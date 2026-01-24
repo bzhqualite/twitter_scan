@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
 """
-Dashboard Web pour Solscan Analyzer - Version 2.0
+Dashboard Web pour Solscan Analyzer - Version 3.0
 - Page détail trader
 - Export CSV
 - Filtres par date
 - Auto-refresh
 - Watchlist
 - PnL non réalisé
+- Score de manipulation (Gini, bundles, timing)
+- Monitoring temps réel
 """
 
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 import json
 import urllib.parse
 from database import Database
+from manipulation_detector import ManipulationDetector, analyze_token_manipulation
+from helius_api import HeliusAPI
 
 DB_PATH = "solscan_data.db"
-
+HELIUS_API_KEY = "568d4165-e4bf-4719-9f7f-148ec8a2883f"
 
 import threading
 import subprocess
@@ -66,6 +70,11 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self.send_csv(table)
         elif path == '/api/analyze/status':
             self.send_json(analysis_status)
+        elif path.startswith('/api/manipulation/'):
+            token = path.replace('/api/manipulation/', '')
+            self.send_json(self.get_manipulation_score(token))
+        elif path == '/api/realtime/status':
+            self.send_json(self.get_realtime_status())
         else:
             self.send_error(404)
 
@@ -214,6 +223,44 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         db = Database(DB_PATH)
         return db.get_watchlist()
 
+    def get_manipulation_score(self, token_address: str):
+        """Calcule le score de manipulation pour un token."""
+        try:
+            api = HeliusAPI(HELIUS_API_KEY)
+
+            # Récupérer les transactions
+            sigs = api.get_signatures_for_address(token_address, limit=500)
+            if not sigs:
+                return {"error": "No transactions found", "score": None}
+
+            sig_list = [s["signature"] for s in sigs]
+            transactions = api.parse_transactions(sig_list[:100])
+
+            if not transactions:
+                return {"error": "Could not parse transactions", "score": None}
+
+            # Analyser
+            detector = ManipulationDetector()
+            score = detector.analyze(transactions, token_address)
+
+            return score.to_dict()
+
+        except Exception as e:
+            return {"error": str(e), "score": None}
+
+    def get_realtime_status(self):
+        """Retourne le status du monitoring temps réel."""
+        return {
+            "websocket_available": True,
+            "polling_available": True,
+            "watchlist_count": len(Database(DB_PATH).get_watchlist()),
+            "instructions": {
+                "realtime": "python realtime_watchlist.py realtime",
+                "polling": "python realtime_watchlist.py polling 30",
+                "new_tokens": "python realtime_listener.py"
+            }
+        }
+
     def send_dashboard(self):
         html = '''<!DOCTYPE html>
 <html lang="fr">
@@ -353,6 +400,57 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         .badge-sold { background: #ff444433; color: #ff4444; }
         .badge-early { background: #ffd70033; color: #ffd700; }
         .badge-watch { background: #667eea33; color: #667eea; }
+        .badge-safe { background: #00ff8833; color: #00ff88; }
+        .badge-low { background: #88ff8833; color: #88ff88; }
+        .badge-medium { background: #ffd70033; color: #ffd700; }
+        .badge-high { background: #ff884433; color: #ff8844; }
+        .badge-critical { background: #ff444433; color: #ff4444; }
+        .risk-meter {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin: 15px 0;
+            padding: 15px;
+            background: #16213e;
+            border-radius: 8px;
+        }
+        .risk-bar {
+            flex: 1;
+            height: 20px;
+            background: #333;
+            border-radius: 10px;
+            overflow: hidden;
+        }
+        .risk-fill {
+            height: 100%;
+            border-radius: 10px;
+            transition: width 0.5s ease;
+        }
+        .risk-fill.safe { background: linear-gradient(90deg, #00ff88, #00cc66); }
+        .risk-fill.low { background: linear-gradient(90deg, #88ff88, #66cc66); }
+        .risk-fill.medium { background: linear-gradient(90deg, #ffd700, #ffaa00); }
+        .risk-fill.high { background: linear-gradient(90deg, #ff8844, #ff6622); }
+        .risk-fill.critical { background: linear-gradient(90deg, #ff4444, #cc2222); }
+        .manipulation-details {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+            gap: 10px;
+            margin-top: 10px;
+        }
+        .manipulation-item {
+            background: #1a1a2e;
+            padding: 10px;
+            border-radius: 6px;
+            text-align: center;
+        }
+        .manipulation-item .value {
+            font-size: 1.2em;
+            font-weight: bold;
+        }
+        .manipulation-item .label {
+            font-size: 0.8em;
+            color: #888;
+        }
         .loading {
             text-align: center;
             padding: 50px;
@@ -946,16 +1044,78 @@ class DashboardHandler(SimpleHTTPRequestHandler):
 
         async function showTokenDetail(address) {
             document.getElementById('modal-title').textContent = 'Traders du Token: ' + address.slice(0,16) + '...';
-            document.getElementById('modal-body').innerHTML = '<div class="loading">Chargement...</div>';
+            document.getElementById('modal-body').innerHTML = '<div class="loading">Chargement des traders et analyse de manipulation...</div>';
             document.getElementById('modal').classList.add('active');
 
             try {
-                const res = await fetch('/api/token/' + address);
-                const data = await res.json();
+                // Charger les données en parallèle
+                const [tradersRes, manipRes] = await Promise.all([
+                    fetch('/api/token/' + address),
+                    fetch('/api/manipulation/' + address)
+                ]);
+
+                const data = await tradersRes.json();
+                const manipData = await manipRes.json();
+
+                // Afficher le score de manipulation
+                let manipHtml = '';
+                if (manipData && !manipData.error) {
+                    const riskClass = manipData.risk_level.toLowerCase();
+                    const riskColors = {
+                        'safe': '#00ff88',
+                        'low': '#88ff88',
+                        'medium': '#ffd700',
+                        'high': '#ff8844',
+                        'critical': '#ff4444'
+                    };
+                    const riskColor = riskColors[riskClass] || '#888';
+
+                    manipHtml = `
+                        <div class="risk-meter">
+                            <div>
+                                <strong style="color:${riskColor}">RISK: ${manipData.risk_level}</strong>
+                                <div style="font-size:0.9em;color:#888">Score: ${manipData.total_score}/100</div>
+                            </div>
+                            <div class="risk-bar">
+                                <div class="risk-fill ${riskClass}" style="width:${manipData.total_score}%"></div>
+                            </div>
+                        </div>
+                        <div class="manipulation-details">
+                            <div class="manipulation-item">
+                                <div class="value" style="color:${manipData.timing_cluster_score > 50 ? '#ff4444' : '#00ff88'}">${manipData.timing_cluster_score}%</div>
+                                <div class="label">Timing Clusters</div>
+                            </div>
+                            <div class="manipulation-item">
+                                <div class="value" style="color:${manipData.bundle_score > 50 ? '#ff4444' : '#00ff88'}">${manipData.bundle_score}%</div>
+                                <div class="label">Bundles</div>
+                            </div>
+                            <div class="manipulation-item">
+                                <div class="value" style="color:${manipData.uniform_amount_score > 50 ? '#ff4444' : '#00ff88'}">${manipData.uniform_amount_score}%</div>
+                                <div class="label">Uniform Amounts</div>
+                            </div>
+                            <div class="manipulation-item">
+                                <div class="value">${manipData.gini_coefficient.toFixed(3)}</div>
+                                <div class="label">Gini Coef</div>
+                            </div>
+                            <div class="manipulation-item">
+                                <div class="value">${manipData.bundles_detected}</div>
+                                <div class="label">Bundles Found</div>
+                            </div>
+                            <div class="manipulation-item">
+                                <div class="value">${manipData.suspicious_wallets_count}</div>
+                                <div class="label">Suspect Wallets</div>
+                            </div>
+                        </div>
+                    `;
+                } else {
+                    manipHtml = '<div style="color:#888;padding:10px">Analyse de manipulation non disponible</div>';
+                }
 
                 let html = `
-                    <p style="margin-bottom:15px">
+                    ${manipHtml}
+                    <p style="margin:15px 0">
                         <button class="btn" onclick="copyAddress('${address}')">Copier Adresse Token</button>
+                        <button class="btn btn-secondary" onclick="analyzeManipulation('${address}')">Re-analyser Manipulation</button>
                     </p>
                     <table>
                         <thead>
@@ -1039,6 +1199,30 @@ class DashboardHandler(SimpleHTTPRequestHandler):
 
         function exportCSV(table) {
             window.open('/api/export/' + table, '_blank');
+        }
+
+        async function analyzeManipulation(tokenAddress) {
+            const btn = event.target;
+            btn.disabled = true;
+            btn.textContent = 'Analyse...';
+
+            try {
+                const res = await fetch('/api/manipulation/' + tokenAddress);
+                const data = await res.json();
+
+                if (data && !data.error) {
+                    alert('Score de manipulation: ' + data.total_score + '/100 (' + data.risk_level + ')');
+                    // Recharger le modal
+                    showTokenDetail(tokenAddress);
+                } else {
+                    alert('Erreur: ' + (data.error || 'Analyse impossible'));
+                }
+            } catch (e) {
+                alert('Erreur: ' + e.message);
+            } finally {
+                btn.disabled = false;
+                btn.textContent = 'Re-analyser Manipulation';
+            }
         }
 
         function toggleAutoRefresh() {
