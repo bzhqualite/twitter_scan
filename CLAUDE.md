@@ -4,40 +4,52 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Solscan Token Analyzer v2.0 - A Python tool for analyzing Solana token transactions via Helius API to identify profitable early buyers ("smart money") and track recurring traders across multiple tokens.
+**Solscan Token Analyzer Pro v4.0** - A Python tool for analyzing Solana memecoin transactions via Helius API to identify profitable early buyers ("smart money"), detect manipulation/scams, and track recurring traders across multiple tokens.
+
+## Quick Start
+
+```bash
+# Install dependencies
+pip install -r requirements.txt
+
+# Launch web dashboard
+python3 dashboard.py
+
+# Open http://localhost:8080
+```
 
 ## Commands
 
 ```bash
-# Analyze a token (fetches all transactions via Helius API)
+# Analyze a token
 python3 analyze_token.py <token_address>
+python3 analyze_token.py <token_address> --save    # Save to DB
 
-# Analyze and save ALL traders to database
-python3 analyze_token.py <token_address> --save
+# View data
+python3 analyze_token.py --top                     # Top 30 traders
+python3 analyze_token.py --recurring               # Recurring traders
+python3 analyze_token.py --dashboard               # Launch dashboard
 
-# View top 30 traders across all analyzed tokens
-python3 analyze_token.py --top
+# Manipulation detection
+python3 manipulation_detector.py <token_address>
 
-# Find recurring traders (present on 2+ tokens)
-python3 analyze_token.py --recurring
+# Realtime monitoring
+python3 realtime_listener.py                       # New pump.fun tokens
+python3 realtime_watchlist.py realtime             # WebSocket mode
+python3 realtime_watchlist.py polling 30           # Polling mode (30s)
 
-# Launch web dashboard on port 8080
-python3 analyze_token.py --dashboard
-# or directly:
-python3 dashboard.py [port]
-
-# Alert system
-python3 alerts.py monitor [interval]     # Monitor watchlist wallets
-python3 alerts.py test                   # Test notifications
-python3 alerts.py setup-telegram         # Telegram config guide
-python3 alerts.py setup-discord          # Discord config guide
+# Alerts
+python3 alerts.py monitor [interval]               # Monitor watchlist
+python3 alerts.py test                             # Test notifications
+python3 alerts.py setup-telegram                   # Telegram guide
+python3 alerts.py setup-discord                    # Discord guide
 ```
 
 ## API Keys
 
-- **Helius API** (primary): `568d4165-e4bf-4719-9f7f-148ec8a2883f`
+- **Helius API**: `568d4165-e4bf-4719-9f7f-148ec8a2883f`
   - Free tier: 500K credits/month
-  - Used for: signatures, transaction parsing, token metadata, price fetching
+  - Used for: signatures, parsing, metadata (DAS API), holders
 
 ## Architecture
 
@@ -45,90 +57,127 @@ python3 alerts.py setup-discord          # Discord config guide
 
 | File | Description |
 |------|-------------|
-| `analyze_token.py` | Main analyzer using Helius API v2.0 |
-| `helius_api.py` | Helius API client with retry, multi-pool detection, price fetching |
-| `database.py` | SQLite database manager with watchlist, alerts support |
-| `dashboard.py` | Web dashboard v2.0 with trader detail, CSV export, auto-refresh |
+| `analyze_token.py` | Main analyzer - fetches & processes all transactions |
+| `helius_api.py` | Helius API client with retry, DAS API, multi-pool detection |
+| `database.py` | SQLite manager - tokens, traders, watchlist, alerts |
+| `dashboard.py` | Web dashboard v4.0 - modern UI with all features |
+| `manipulation_detector.py` | Scam/manipulation detection (Gini, bundles, timing) |
+| `realtime_listener.py` | WebSocket listener for new pump.fun tokens |
+| `realtime_watchlist.py` | Realtime monitoring of watchlist wallets |
 | `alerts.py` | Telegram/Discord notification system |
-| `analyzer.py` | Legacy CSV-based analyzer (deprecated) |
-| `solscan_data.db` | SQLite database |
 
-### Data Flow
-1. `HeliusAPI.get_signatures_for_address()` fetches all transaction signatures (paginated, 1000/request)
-2. `HeliusAPI.parse_transactions()` gets detailed transaction data in batches of 100
-3. `HeliusAPI.detect_pools_in_transactions()` auto-detects pool addresses
-4. `TokenAnalyzer._process_transaction()` categorizes each transaction (buy/sell/P2P)
-5. Results stored in SQLite for cross-token analysis
-6. Dashboard displays rankings via HTTP API
-7. Alert system monitors watchlist and sends notifications
+### Database Schema
 
-### Key Components
+```
+tokens              - Analyzed tokens with metadata and price
+traders             - Aggregated stats per wallet
+trader_token_stats  - Per-token performance for each trader
+watchlist           - Tracked wallets for monitoring
+alerts              - Notification history
+```
 
-**WalletStats (dataclass)**: Tracks per-wallet metrics including:
-- DEX purchases/sales with SOL amounts
-- P2P transfers received/sent
-- Computed properties: `realized_pnl_sol`, `unrealized_pnl_sol`, `total_pnl_sol`, `is_potential_insider`, `current_holdings`
+## Dashboard v4.0
 
-**TokenAnalyzer**: Main analysis engine
-- Pagination: fetches up to 20,000 transactions per token
-- Multi-pool detection: Pump.fun, Raydium, Orca, Jupiter, Meteora
-- Price fetching via Jupiter Price API
-- Saves ALL traders (not just top 50)
+### Pages
 
-**HeliusAPI**: API client with improvements
-- Exponential backoff retry (3 attempts)
-- Rate limiting (100ms between requests)
-- Parallel transaction parsing
-- Pool auto-detection
-- Live token price fetching
+| Page | Description |
+|------|-------------|
+| **Dashboard** | Overview stats + quick analyze + top 10 traders |
+| **Analyser Token** | Full analysis form with progress tracking |
+| **Top Traders** | Searchable list with PnL realized/unrealized |
+| **Récurrents** | Traders present on 2+ tokens |
+| **Early Buyers** | Filter by token, shows HOLD/SOLD status |
+| **Tokens** | All analyzed tokens with Risk analysis button |
+| **Watchlist** | Add/remove wallets with labels |
+| **Temps Réel** | Realtime monitoring status and instructions |
+| **Alertes** | Recent notifications history |
+| **Détecteur Scam** | Manipulation risk analysis tool |
 
-**Database Schema**:
-- `tokens`: Analyzed tokens with metadata and current price
-- `traders`: Aggregated stats per wallet across all tokens
-- `trader_token_stats`: Per-token performance for each trader
-- `watchlist`: Tracked wallets for monitoring
-- `alerts`: Notification history
+### API Endpoints
 
-### Dashboard v2.0 Features
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/api/stats` | GET | Global statistics |
+| `/api/traders?limit=N` | GET | Top traders |
+| `/api/tokens` | GET | All tokens |
+| `/api/recurring` | GET | Recurring traders |
+| `/api/early-buyers?token=X` | GET | Early buyers |
+| `/api/trader/<address>` | GET | Trader history |
+| `/api/token/<address>` | GET | Token traders |
+| `/api/manipulation/<address>` | GET | Risk score |
+| `/api/watchlist` | GET | Watchlist |
+| `/api/watchlist/add` | POST | Add wallet |
+| `/api/watchlist/remove` | POST | Remove wallet |
+| `/api/analyze` | POST | Start analysis |
+| `/api/analyze/status` | GET | Analysis progress |
+| `/api/realtime/status` | GET | Monitoring status |
+| `/api/export/traders` | GET | CSV export |
+| `/api/export/tokens` | GET | CSV export |
 
-| Feature | Description |
-|---------|-------------|
-| Trader Detail | Click to see full history across all tokens |
-| CSV Export | Download traders or tokens as CSV |
-| Watchlist | Add wallets to monitor |
-| Auto-refresh | Configurable interval (5-300s) |
-| Early Buyers Tab | Filter by first 5 minutes |
-| PnL Display | Both realized and unrealized |
+### Keyboard Shortcuts
 
-### Dashboard API Endpoints
+- `Escape` - Close modal
+- `` ` `` (backtick) - Toggle console
 
-| Endpoint | Description |
-|----------|-------------|
-| `/` | Web dashboard UI |
-| `/api/stats` | Global statistics |
-| `/api/traders` | Top traders with limit param |
-| `/api/tokens` | All analyzed tokens |
-| `/api/recurring` | Traders on 2+ tokens |
-| `/api/early-buyers` | Early buyers list |
-| `/api/trader/<address>` | Trader history |
-| `/api/token/<address>` | Token's top traders |
-| `/api/watchlist` | Get watchlist |
-| `/api/watchlist/add` | POST - Add to watchlist |
-| `/api/watchlist/remove` | POST - Remove from watchlist |
-| `/api/export/traders` | CSV export |
-| `/api/export/tokens` | CSV export |
+## Manipulation Detection
+
+### Metrics (weighted score 0-100)
+
+| Metric | Weight | Detection |
+|--------|--------|-----------|
+| Timing Clusters | 40% | Coordinated buys within 30s/1min/5min |
+| Bundle Detection | 30% | Multiple buys in single transaction |
+| Uniform Amounts | 20% | Similar buy amounts = bot activity |
+| Gini Coefficient | 10% | Token concentration among holders |
+
+### Risk Levels
+
+- **SAFE** (0-15): Low manipulation indicators
+- **LOW** (15-30): Minor concerns
+- **MEDIUM** (30-50): Moderate risk
+- **HIGH** (50-70): Significant manipulation signs
+- **CRITICAL** (70-100): Likely scam/rug
 
 ## Key Logic
 
-- **Pool Detection**: Auto-detects pools appearing in >10% of swaps
-- **Buy detection**: Token transfer FROM pool TO wallet
-- **Sell detection**: Token transfer FROM wallet TO pool
-- **SOL calculation**: Filter by direction (SOL going TO pool for buys, FROM pool for sells)
-- **Insider detection**: Wallet sells tokens but never bought via DEX (only received P2P)
-- **Early buyer**: First buy within 5 minutes of token launch (300 seconds)
-- **PnL calculation**:
-  - Realized = SOL received from sales - (avg buy price * tokens sold)
-  - Unrealized = current holdings * current price - cost basis
+### Pool Detection
+- Auto-detects pools appearing in >10% of swaps
+- Known pools: Pump.fun, Raydium, Orca, Jupiter, Meteora
+
+### Trade Detection
+- **Buy**: Token transfer FROM pool TO wallet
+- **Sell**: Token transfer FROM wallet TO pool
+- **P2P**: Transfer between non-pool wallets
+
+### PnL Calculation
+```
+Realized PnL = SOL received - (avg buy price * tokens sold)
+Unrealized PnL = current holdings * current price - cost basis
+Total PnL = Realized + Unrealized
+```
+
+### Special Detections
+- **Early Buyer**: First buy within 300 seconds of token launch
+- **Insider**: Sells tokens but never bought via DEX (only received P2P)
+- **Recurring Trader**: Present on 2+ analyzed tokens
+
+## Token Metadata
+
+For pump.fun tokens, standard Metaplex metadata is often empty. The system uses:
+1. Standard `token-metadata` API (Metaplex)
+2. Fallback to DAS API `getAsset` (works for pump.fun)
+
+## Realtime Monitoring
+
+### WebSocket Mode
+- Connects to Helius WebSocket
+- Subscribes to watchlist wallet logs
+- ~50ms latency for trade detection
+
+### Polling Mode
+- Checks signatures every N seconds
+- More stable, no connection maintenance
+- Configurable interval (default 30s)
 
 ## Known Pools
 
@@ -144,28 +193,40 @@ KNOWN_POOLS = {
 }
 ```
 
-## Alert System
+## Alert Configuration
 
-Configure in `alerts.py`:
+In `alerts.py`:
 ```python
 TELEGRAM_BOT_TOKEN = "your_bot_token"
 TELEGRAM_CHAT_ID = "your_chat_id"
 DISCORD_WEBHOOK_URL = "your_webhook_url"
 ```
 
-Features:
-- Monitors watchlist wallets every X seconds
-- Sends alerts on buy/sell activity
-- Supports both Telegram and Discord
-- Stores alerts in DB for retry
+## Version History
 
-## Recent Improvements (v2.0)
+### v4.0 (Current)
+- Complete UI/UX redesign with modern dark theme
+- 10 dedicated pages/sections
+- Manipulation detection with risk meter
+- Realtime monitoring system
+- DAS API for pump.fun metadata
+- Responsive design (mobile support)
+- Console with live logs
+- Keyboard shortcuts
 
-1. **Fixed SOL calculation** - Filters by transfer direction
-2. **Multi-pool detection** - Supports Raydium, Orca, Jupiter, Meteora
-3. **Unrealized PnL** - Live price from Jupiter API
-4. **Retry with backoff** - Handles API errors gracefully
-5. **Saves all traders** - Not just top 50
-6. **Dashboard v2** - Detail pages, CSV export, watchlist, auto-refresh
-7. **Alert system** - Telegram/Discord notifications
-8. **Parallel processing** - Faster transaction parsing
+### v3.0
+- Added manipulation detector
+- WebSocket listeners for pump.fun
+- Realtime watchlist monitoring
+
+### v2.0
+- Fixed SOL calculation
+- Multi-pool detection
+- Unrealized PnL
+- Dashboard with watchlist
+- Alert system
+
+### v1.0
+- Initial Helius API integration
+- Basic transaction parsing
+- SQLite storage
