@@ -1,80 +1,78 @@
 #!/usr/bin/env python3
 """
-Dashboard Web pour Solscan Analyzer - Version 3.0
-- Page détail trader
-- Export CSV
-- Filtres par date
-- Auto-refresh
-- Watchlist
-- PnL non réalisé
-- Score de manipulation (Gini, bundles, timing)
-- Monitoring temps réel
+Dashboard Web pour Solscan Analyzer - Version 4.0
+Interface moderne complète avec toutes les fonctionnalités
 """
 
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 import json
 import urllib.parse
+import threading
+import subprocess
+import time
+from datetime import datetime
 from database import Database
-from manipulation_detector import ManipulationDetector, analyze_token_manipulation
+from manipulation_detector import ManipulationDetector
 from helius_api import HeliusAPI
 
 DB_PATH = "solscan_data.db"
 HELIUS_API_KEY = "568d4165-e4bf-4719-9f7f-148ec8a2883f"
 
-import threading
-import subprocess
-
-# Variable globale pour le status de l'analyse
+# Status global pour l'analyse
 analysis_status = {
     "running": False,
     "token": "",
     "progress": "",
-    "logs": [],  # Liste des logs
+    "logs": [],
     "error": "",
     "completed": False
+}
+
+# Status du monitoring temps réel
+realtime_status = {
+    "running": False,
+    "mode": "",  # "websocket" ou "polling"
+    "wallets_watched": 0,
+    "last_activity": None,
+    "trades_detected": 0
 }
 
 
 class DashboardHandler(SimpleHTTPRequestHandler):
     """Handler pour le dashboard web."""
 
+    def log_message(self, format, *args):
+        pass  # Silence les logs HTTP
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
 
-        if path == '/' or path == '/index.html':
-            self.send_dashboard()
-        elif path == '/api/stats':
-            self.send_json(self.get_stats())
-        elif path == '/api/traders':
-            limit = int(query.get('limit', [100])[0])
-            self.send_json(self.get_traders(limit))
-        elif path == '/api/tokens':
-            self.send_json(self.get_tokens())
-        elif path == '/api/recurring':
-            self.send_json(self.get_recurring())
-        elif path == '/api/early-buyers':
-            token = query.get('token', [None])[0]
-            self.send_json(self.get_early_buyers(token))
+        routes = {
+            '/': self.send_dashboard,
+            '/index.html': self.send_dashboard,
+            '/api/stats': lambda: self.send_json(self.get_stats()),
+            '/api/traders': lambda: self.send_json(self.get_traders(int(query.get('limit', [100])[0]))),
+            '/api/tokens': lambda: self.send_json(self.get_tokens()),
+            '/api/recurring': lambda: self.send_json(self.get_recurring()),
+            '/api/early-buyers': lambda: self.send_json(self.get_early_buyers(query.get('token', [None])[0])),
+            '/api/watchlist': lambda: self.send_json(self.get_watchlist()),
+            '/api/analyze/status': lambda: self.send_json(analysis_status),
+            '/api/realtime/status': lambda: self.send_json(self.get_realtime_status()),
+            '/api/alerts': lambda: self.send_json(self.get_alerts()),
+        }
+
+        if path in routes:
+            routes[path]() if callable(routes[path]) else routes[path]
         elif path.startswith('/api/trader/'):
-            address = path.replace('/api/trader/', '')
-            self.send_json(self.get_trader_detail(address))
+            self.send_json(self.get_trader_detail(path.replace('/api/trader/', '')))
         elif path.startswith('/api/token/'):
-            address = path.replace('/api/token/', '')
-            self.send_json(self.get_token_detail(address))
-        elif path == '/api/watchlist':
-            self.send_json(self.get_watchlist())
-        elif path.startswith('/api/export/'):
-            table = path.replace('/api/export/', '')
-            self.send_csv(table)
-        elif path == '/api/analyze/status':
-            self.send_json(analysis_status)
+            self.send_json(self.get_token_detail(path.replace('/api/token/', '')))
         elif path.startswith('/api/manipulation/'):
-            token = path.replace('/api/manipulation/', '')
-            self.send_json(self.get_manipulation_score(token))
-        elif path == '/api/realtime/status':
-            self.send_json(self.get_realtime_status())
+            self.send_json(self.get_manipulation_score(path.replace('/api/manipulation/', '')))
+        elif path.startswith('/api/export/'):
+            self.send_csv(path.replace('/api/export/', ''))
         else:
             self.send_error(404)
 
@@ -91,20 +89,16 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             data = {}
 
         if path == '/api/watchlist/add':
-            address = data.get('address', '')
-            label = data.get('label', '')
             db = Database(DB_PATH)
-            success = db.add_to_watchlist(address, label)
+            success = db.add_to_watchlist(data.get('address', ''), data.get('label', ''))
             self.send_json({'success': success})
         elif path == '/api/watchlist/remove':
-            address = data.get('address', '')
             db = Database(DB_PATH)
-            success = db.remove_from_watchlist(address)
+            success = db.remove_from_watchlist(data.get('address', ''))
             self.send_json({'success': success})
         elif path == '/api/analyze':
             token_address = data.get('token', '')
             if token_address and not analysis_status["running"]:
-                # Lancer l'analyse en background
                 thread = threading.Thread(target=self.run_analysis, args=(token_address,))
                 thread.daemon = True
                 thread.start()
@@ -113,23 +107,28 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self.send_json({'success': False, 'message': 'Une analyse est déjà en cours'})
             else:
                 self.send_json({'success': False, 'message': 'Adresse token requise'})
+        elif path == '/api/realtime/start':
+            mode = data.get('mode', 'polling')
+            self.start_realtime_monitor(mode)
+            self.send_json({'success': True})
+        elif path == '/api/realtime/stop':
+            self.stop_realtime_monitor()
+            self.send_json({'success': True})
         else:
             self.send_error(404)
 
     def run_analysis(self, token_address: str):
-        """Lance l'analyse d'un token en background."""
         global analysis_status
         analysis_status = {
             "running": True,
             "token": token_address,
             "progress": "Démarrage...",
-            "logs": ["[START] Analyse de " + token_address],
+            "logs": [f"[{datetime.now().strftime('%H:%M:%S')}] Analyse de {token_address}"],
             "error": "",
             "completed": False
         }
 
         try:
-            # Lancer le script d'analyse
             process = subprocess.Popen(
                 ["python3", "analyze_token.py", token_address, "--save"],
                 stdout=subprocess.PIPE,
@@ -138,31 +137,37 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 bufsize=1
             )
 
-            # Lire la sortie en temps réel
             for line in process.stdout:
                 line = line.strip()
                 if line:
                     analysis_status["progress"] = line
-                    analysis_status["logs"].append(line)
-                    # Garder max 200 lignes
-                    if len(analysis_status["logs"]) > 200:
-                        analysis_status["logs"] = analysis_status["logs"][-200:]
+                    analysis_status["logs"].append(f"[{datetime.now().strftime('%H:%M:%S')}] {line}")
+                    if len(analysis_status["logs"]) > 500:
+                        analysis_status["logs"] = analysis_status["logs"][-500:]
 
             process.wait()
 
             if process.returncode == 0:
                 analysis_status["completed"] = True
                 analysis_status["progress"] = "Analyse terminée!"
-                analysis_status["logs"].append("[OK] Analyse terminée avec succès!")
+                analysis_status["logs"].append(f"[{datetime.now().strftime('%H:%M:%S')}] Analyse terminée avec succès!")
             else:
                 analysis_status["error"] = "Erreur lors de l'analyse"
-                analysis_status["logs"].append("[ERROR] Erreur lors de l'analyse")
 
         except Exception as e:
             analysis_status["error"] = str(e)
-            analysis_status["logs"].append("[ERROR] " + str(e))
         finally:
             analysis_status["running"] = False
+
+    def start_realtime_monitor(self, mode: str):
+        global realtime_status
+        realtime_status["running"] = True
+        realtime_status["mode"] = mode
+        realtime_status["wallets_watched"] = len(Database(DB_PATH).get_watchlist())
+
+    def stop_realtime_monitor(self):
+        global realtime_status
+        realtime_status["running"] = False
 
     def send_json(self, data):
         self.send_response(200)
@@ -178,7 +183,6 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self.send_response(200)
             self.send_header('Content-Type', 'text/csv')
             self.send_header('Content-Disposition', f'attachment; filename="{table}.csv"')
-            self.send_header('Access-Control-Allow-Origin', '*')
             self.end_headers()
             self.wfile.write(csv_content.encode())
         else:
@@ -223,42 +227,32 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         db = Database(DB_PATH)
         return db.get_watchlist()
 
+    def get_alerts(self):
+        db = Database(DB_PATH)
+        return db.get_recent_alerts(limit=50)
+
     def get_manipulation_score(self, token_address: str):
-        """Calcule le score de manipulation pour un token."""
         try:
             api = HeliusAPI(HELIUS_API_KEY)
-
-            # Récupérer les transactions
             sigs = api.get_signatures_for_address(token_address, limit=500)
             if not sigs:
-                return {"error": "No transactions found", "score": None}
+                return {"error": "No transactions found"}
 
-            sig_list = [s["signature"] for s in sigs]
-            transactions = api.parse_transactions(sig_list[:100])
-
+            transactions = api.parse_transactions([s["signature"] for s in sigs][:100])
             if not transactions:
-                return {"error": "Could not parse transactions", "score": None}
+                return {"error": "Could not parse transactions"}
 
-            # Analyser
             detector = ManipulationDetector()
             score = detector.analyze(transactions, token_address)
-
             return score.to_dict()
 
         except Exception as e:
-            return {"error": str(e), "score": None}
+            return {"error": str(e)}
 
     def get_realtime_status(self):
-        """Retourne le status du monitoring temps réel."""
         return {
-            "websocket_available": True,
-            "polling_available": True,
-            "watchlist_count": len(Database(DB_PATH).get_watchlist()),
-            "instructions": {
-                "realtime": "python realtime_watchlist.py realtime",
-                "polling": "python realtime_watchlist.py polling 30",
-                "new_tokens": "python realtime_listener.py"
-            }
+            **realtime_status,
+            "watchlist_count": len(Database(DB_PATH).get_watchlist())
         }
 
     def send_dashboard(self):
@@ -267,908 +261,1926 @@ class DashboardHandler(SimpleHTTPRequestHandler):
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Solscan Analyzer Dashboard v2.0</title>
+    <title>Solscan Analyzer Pro</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
     <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body {
-            font-family: 'Segoe UI', system-ui, sans-serif;
-            background: #0a0a0f;
-            color: #e0e0e0;
-            min-height: 100vh;
+        :root {
+            --bg-primary: #0a0a0f;
+            --bg-secondary: #12121a;
+            --bg-tertiary: #1a1a25;
+            --bg-card: #16161f;
+            --border: #2a2a3a;
+            --text-primary: #ffffff;
+            --text-secondary: #a0a0b0;
+            --text-muted: #606070;
+            --accent: #6366f1;
+            --accent-hover: #5558e3;
+            --success: #10b981;
+            --warning: #f59e0b;
+            --danger: #ef4444;
+            --info: #3b82f6;
         }
-        .container { max-width: 1600px; margin: 0 auto; padding: 20px; }
-        h1 {
-            text-align: center;
-            padding: 30px 0;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Inter', -apple-system, sans-serif;
+            background: var(--bg-primary);
+            color: var(--text-primary);
+            min-height: 100vh;
+            display: flex;
+        }
+
+        /* Sidebar */
+        .sidebar {
+            width: 260px;
+            background: var(--bg-secondary);
+            border-right: 1px solid var(--border);
+            height: 100vh;
+            position: fixed;
+            left: 0;
+            top: 0;
+            display: flex;
+            flex-direction: column;
+            z-index: 100;
+        }
+
+        .logo {
+            padding: 24px;
+            border-bottom: 1px solid var(--border);
+        }
+
+        .logo h1 {
+            font-size: 1.25rem;
+            font-weight: 700;
+            background: linear-gradient(135deg, #6366f1, #a855f7);
             -webkit-background-clip: text;
             -webkit-text-fill-color: transparent;
-            font-size: 2.5em;
         }
-        .stats {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-            gap: 15px;
-            margin-bottom: 30px;
+
+        .logo span {
+            font-size: 0.75rem;
+            color: var(--text-muted);
         }
-        .stat-card {
-            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
-            border-radius: 12px;
-            padding: 20px;
-            text-align: center;
-            border: 1px solid #333;
-        }
-        .stat-value {
-            font-size: 1.8em;
-            font-weight: bold;
-            color: #00ff88;
-        }
-        .stat-value.secondary { color: #ffd700; }
-        .stat-label { color: #888; margin-top: 5px; font-size: 0.9em; }
-        .tabs {
-            display: flex;
-            gap: 10px;
-            margin-bottom: 20px;
-            border-bottom: 2px solid #333;
-            padding-bottom: 10px;
-            flex-wrap: wrap;
-        }
-        .tab {
-            padding: 10px 20px;
-            background: #1a1a2e;
-            border: none;
-            color: #888;
-            cursor: pointer;
-            border-radius: 8px 8px 0 0;
-            font-size: 1em;
-            transition: all 0.2s;
-        }
-        .tab.active { background: #667eea; color: white; }
-        .tab:hover { background: #333; }
-        .toolbar {
-            display: flex;
-            gap: 10px;
-            margin-bottom: 20px;
-            flex-wrap: wrap;
-            align-items: center;
-        }
-        .search {
+
+        .nav {
             flex: 1;
-            min-width: 200px;
-            padding: 12px 20px;
-            background: #1a1a2e;
-            border: 1px solid #333;
-            border-radius: 8px;
-            color: white;
-            font-size: 1em;
+            padding: 16px 12px;
+            overflow-y: auto;
         }
-        .search:focus { outline: none; border-color: #667eea; }
-        .btn {
-            padding: 12px 20px;
-            background: #667eea;
-            border: none;
-            color: white;
+
+        .nav-section {
+            margin-bottom: 24px;
+        }
+
+        .nav-section-title {
+            font-size: 0.7rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: var(--text-muted);
+            padding: 8px 12px;
+        }
+
+        .nav-item {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 12px 16px;
             border-radius: 8px;
+            color: var(--text-secondary);
             cursor: pointer;
-            font-size: 0.9em;
-            transition: all 0.2s;
+            transition: all 0.15s;
+            margin-bottom: 4px;
+            font-size: 0.9rem;
         }
-        .btn:hover { background: #5a6fd6; }
-        .btn-secondary { background: #333; }
-        .btn-secondary:hover { background: #444; }
-        .btn-success { background: #00aa55; }
-        .btn-danger { background: #cc3333; }
+
+        .nav-item:hover {
+            background: var(--bg-tertiary);
+            color: var(--text-primary);
+        }
+
+        .nav-item.active {
+            background: var(--accent);
+            color: white;
+        }
+
+        .nav-item .icon {
+            width: 20px;
+            text-align: center;
+        }
+
+        .nav-item .badge {
+            margin-left: auto;
+            background: var(--danger);
+            color: white;
+            font-size: 0.7rem;
+            padding: 2px 8px;
+            border-radius: 10px;
+        }
+
+        /* Main Content */
+        .main {
+            flex: 1;
+            margin-left: 260px;
+            min-height: 100vh;
+        }
+
+        /* Header */
+        .header {
+            background: var(--bg-secondary);
+            border-bottom: 1px solid var(--border);
+            padding: 16px 32px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            position: sticky;
+            top: 0;
+            z-index: 50;
+        }
+
+        .header-left {
+            display: flex;
+            align-items: center;
+            gap: 20px;
+        }
+
+        .page-title {
+            font-size: 1.25rem;
+            font-weight: 600;
+        }
+
+        .header-right {
+            display: flex;
+            align-items: center;
+            gap: 16px;
+        }
+
+        .status-indicator {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 8px 16px;
+            background: var(--bg-tertiary);
+            border-radius: 20px;
+            font-size: 0.85rem;
+        }
+
+        .status-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--success);
+        }
+
+        .status-dot.warning { background: var(--warning); }
+        .status-dot.danger { background: var(--danger); }
+        .status-dot.pulse { animation: pulse 2s infinite; }
+
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.4; }
+        }
+
+        /* Content Area */
+        .content {
+            padding: 32px;
+        }
+
+        /* Stats Grid */
+        .stats-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 20px;
+            margin-bottom: 32px;
+        }
+
+        .stat-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 24px;
+        }
+
+        .stat-card .label {
+            font-size: 0.8rem;
+            color: var(--text-muted);
+            margin-bottom: 8px;
+        }
+
+        .stat-card .value {
+            font-size: 1.75rem;
+            font-weight: 700;
+        }
+
+        .stat-card .value.success { color: var(--success); }
+        .stat-card .value.warning { color: var(--warning); }
+        .stat-card .value.danger { color: var(--danger); }
+
+        .stat-card .change {
+            font-size: 0.8rem;
+            margin-top: 8px;
+        }
+
+        .stat-card .change.positive { color: var(--success); }
+        .stat-card .change.negative { color: var(--danger); }
+
+        /* Section */
+        .section {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            margin-bottom: 24px;
+        }
+
+        .section-header {
+            padding: 20px 24px;
+            border-bottom: 1px solid var(--border);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        .section-title {
+            font-size: 1rem;
+            font-weight: 600;
+        }
+
+        .section-body {
+            padding: 24px;
+        }
+
+        /* Analyze Form */
+        .analyze-box {
+            background: linear-gradient(135deg, var(--bg-tertiary), var(--bg-card));
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 24px;
+            margin-bottom: 32px;
+        }
+
+        .analyze-box h3 {
+            margin-bottom: 16px;
+            font-size: 1rem;
+        }
+
+        .analyze-form {
+            display: flex;
+            gap: 12px;
+        }
+
+        .input-group {
+            flex: 1;
+            position: relative;
+        }
+
+        .input {
+            width: 100%;
+            padding: 14px 20px;
+            background: var(--bg-primary);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            color: var(--text-primary);
+            font-size: 0.95rem;
+            font-family: 'JetBrains Mono', monospace;
+        }
+
+        .input:focus {
+            outline: none;
+            border-color: var(--accent);
+            box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.2);
+        }
+
+        .input::placeholder {
+            color: var(--text-muted);
+        }
+
+        /* Buttons */
+        .btn {
+            padding: 14px 24px;
+            border: none;
+            border-radius: 8px;
+            font-size: 0.9rem;
+            font-weight: 500;
+            cursor: pointer;
+            transition: all 0.15s;
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .btn-primary {
+            background: var(--accent);
+            color: white;
+        }
+
+        .btn-primary:hover {
+            background: var(--accent-hover);
+        }
+
+        .btn-secondary {
+            background: var(--bg-tertiary);
+            color: var(--text-primary);
+            border: 1px solid var(--border);
+        }
+
+        .btn-secondary:hover {
+            background: var(--border);
+        }
+
+        .btn-success {
+            background: var(--success);
+            color: white;
+        }
+
+        .btn-danger {
+            background: var(--danger);
+            color: white;
+        }
+
+        .btn-sm {
+            padding: 8px 16px;
+            font-size: 0.8rem;
+        }
+
+        .btn:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
+        /* Tables */
+        .table-container {
+            overflow-x: auto;
+        }
+
         table {
             width: 100%;
             border-collapse: collapse;
-            background: #1a1a2e;
-            border-radius: 12px;
-            overflow: hidden;
         }
+
         th, td {
-            padding: 12px 15px;
+            padding: 14px 16px;
             text-align: left;
-            border-bottom: 1px solid #333;
+            border-bottom: 1px solid var(--border);
         }
+
         th {
-            background: #16213e;
-            color: #667eea;
+            font-size: 0.75rem;
             font-weight: 600;
-            position: sticky;
-            top: 0;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: var(--text-muted);
+            background: var(--bg-tertiary);
         }
-        tr:hover { background: #252540; }
+
+        tr:hover {
+            background: var(--bg-tertiary);
+        }
+
         .address {
-            font-family: 'Courier New', monospace;
-            font-size: 0.85em;
-            color: #00ff88;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.85rem;
+            color: var(--accent);
             cursor: pointer;
         }
-        .address:hover { text-decoration: underline; }
-        .positive { color: #00ff88; }
-        .negative { color: #ff4444; }
-        .neutral { color: #888; }
-        .badge {
-            display: inline-block;
-            padding: 3px 8px;
-            border-radius: 12px;
-            font-size: 0.75em;
-            font-weight: bold;
-            margin-left: 5px;
+
+        .address:hover {
+            text-decoration: underline;
         }
-        .badge-hold { background: #00ff8833; color: #00ff88; }
-        .badge-sold { background: #ff444433; color: #ff4444; }
-        .badge-early { background: #ffd70033; color: #ffd700; }
-        .badge-watch { background: #667eea33; color: #667eea; }
-        .badge-safe { background: #00ff8833; color: #00ff88; }
-        .badge-low { background: #88ff8833; color: #88ff88; }
-        .badge-medium { background: #ffd70033; color: #ffd700; }
-        .badge-high { background: #ff884433; color: #ff8844; }
-        .badge-critical { background: #ff444433; color: #ff4444; }
+
+        /* Badges */
+        .badge {
+            display: inline-flex;
+            align-items: center;
+            padding: 4px 10px;
+            border-radius: 6px;
+            font-size: 0.75rem;
+            font-weight: 500;
+        }
+
+        .badge-success {
+            background: rgba(16, 185, 129, 0.15);
+            color: var(--success);
+        }
+
+        .badge-danger {
+            background: rgba(239, 68, 68, 0.15);
+            color: var(--danger);
+        }
+
+        .badge-warning {
+            background: rgba(245, 158, 11, 0.15);
+            color: var(--warning);
+        }
+
+        .badge-info {
+            background: rgba(59, 130, 246, 0.15);
+            color: var(--info);
+        }
+
+        /* Risk Meter */
         .risk-meter {
             display: flex;
             align-items: center;
-            gap: 10px;
-            margin: 15px 0;
-            padding: 15px;
-            background: #16213e;
+            gap: 16px;
+            padding: 20px;
+            background: var(--bg-tertiary);
             border-radius: 8px;
+            margin-bottom: 20px;
         }
-        .risk-bar {
+
+        .risk-score {
+            text-align: center;
+            min-width: 80px;
+        }
+
+        .risk-score .number {
+            font-size: 2rem;
+            font-weight: 700;
+        }
+
+        .risk-score .label {
+            font-size: 0.75rem;
+            color: var(--text-muted);
+        }
+
+        .risk-bar-container {
             flex: 1;
-            height: 20px;
-            background: #333;
-            border-radius: 10px;
+        }
+
+        .risk-bar {
+            height: 12px;
+            background: var(--bg-primary);
+            border-radius: 6px;
             overflow: hidden;
         }
-        .risk-fill {
+
+        .risk-bar-fill {
             height: 100%;
-            border-radius: 10px;
+            border-radius: 6px;
             transition: width 0.5s ease;
         }
-        .risk-fill.safe { background: linear-gradient(90deg, #00ff88, #00cc66); }
-        .risk-fill.low { background: linear-gradient(90deg, #88ff88, #66cc66); }
-        .risk-fill.medium { background: linear-gradient(90deg, #ffd700, #ffaa00); }
-        .risk-fill.high { background: linear-gradient(90deg, #ff8844, #ff6622); }
-        .risk-fill.critical { background: linear-gradient(90deg, #ff4444, #cc2222); }
-        .manipulation-details {
+
+        .risk-bar-fill.safe { background: linear-gradient(90deg, #10b981, #34d399); }
+        .risk-bar-fill.low { background: linear-gradient(90deg, #22c55e, #86efac); }
+        .risk-bar-fill.medium { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+        .risk-bar-fill.high { background: linear-gradient(90deg, #f97316, #fb923c); }
+        .risk-bar-fill.critical { background: linear-gradient(90deg, #ef4444, #f87171); }
+
+        .risk-details {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-            gap: 10px;
-            margin-top: 10px;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 12px;
+            margin-top: 16px;
         }
-        .manipulation-item {
-            background: #1a1a2e;
-            padding: 10px;
+
+        .risk-detail-item {
+            background: var(--bg-primary);
+            padding: 12px;
             border-radius: 6px;
             text-align: center;
         }
-        .manipulation-item .value {
-            font-size: 1.2em;
-            font-weight: bold;
+
+        .risk-detail-item .value {
+            font-size: 1.25rem;
+            font-weight: 600;
         }
-        .manipulation-item .label {
-            font-size: 0.8em;
-            color: #888;
+
+        .risk-detail-item .label {
+            font-size: 0.7rem;
+            color: var(--text-muted);
+            margin-top: 4px;
         }
-        .loading {
-            text-align: center;
-            padding: 50px;
-            color: #666;
-        }
-        .copy-btn {
-            background: #333;
-            border: none;
-            color: #888;
-            padding: 5px 10px;
-            border-radius: 4px;
-            cursor: pointer;
-            font-size: 0.8em;
-            margin-left: 5px;
-        }
-        .copy-btn:hover { background: #444; color: white; }
-        .modal {
+
+        /* Modal */
+        .modal-overlay {
             display: none;
             position: fixed;
             top: 0;
             left: 0;
-            width: 100%;
-            height: 100%;
-            background: rgba(0,0,0,0.8);
+            right: 0;
+            bottom: 0;
+            background: rgba(0, 0, 0, 0.7);
             z-index: 1000;
+            align-items: flex-start;
+            justify-content: center;
+            padding: 60px 20px;
             overflow-y: auto;
         }
-        .modal.active { display: flex; justify-content: center; align-items: flex-start; padding: 50px 20px; }
-        .modal-content {
-            background: #1a1a2e;
-            border-radius: 12px;
-            padding: 30px;
-            max-width: 1000px;
-            width: 100%;
-            border: 1px solid #333;
-        }
-        .modal-header {
+
+        .modal-overlay.active {
             display: flex;
-            justify-content: space-between;
-            align-items: center;
-            margin-bottom: 20px;
         }
-        .modal-title { font-size: 1.5em; color: #667eea; }
-        .close-btn {
+
+        .modal {
+            background: var(--bg-secondary);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            width: 100%;
+            max-width: 900px;
+        }
+
+        .modal-header {
+            padding: 20px 24px;
+            border-bottom: 1px solid var(--border);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        .modal-title {
+            font-size: 1.1rem;
+            font-weight: 600;
+        }
+
+        .modal-close {
             background: none;
             border: none;
-            color: #888;
-            font-size: 2em;
+            color: var(--text-muted);
+            font-size: 1.5rem;
             cursor: pointer;
+            padding: 4px;
         }
-        .close-btn:hover { color: white; }
-        .detail-stats {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-            gap: 15px;
-            margin-bottom: 20px;
-        }
-        .refresh-indicator {
-            display: inline-block;
-            width: 10px;
-            height: 10px;
-            background: #00ff88;
-            border-radius: 50%;
-            margin-left: 10px;
-            animation: pulse 2s infinite;
-        }
-        @keyframes pulse {
-            0%, 100% { opacity: 1; }
-            50% { opacity: 0.3; }
-        }
-        .auto-refresh { display: flex; align-items: center; gap: 10px; }
-        .auto-refresh input { width: 60px; }
-        .analyze-form {
-            display: flex;
-            gap: 15px;
-            margin-bottom: 25px;
-            padding: 20px;
-            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
-            border-radius: 12px;
-            border: 1px solid #333;
-            align-items: center;
-            flex-wrap: wrap;
-        }
-        .analyze-form .search { min-width: 300px; }
-        .progress-bar {
-            height: 4px;
-            background: #333;
-            border-radius: 2px;
-            overflow: hidden;
-            margin-top: 8px;
-        }
-        .progress-bar-fill {
-            height: 100%;
-            background: linear-gradient(90deg, #667eea, #764ba2);
-            animation: progress 2s ease-in-out infinite;
-        }
-        @keyframes progress {
-            0% { width: 0%; }
-            50% { width: 70%; }
-            100% { width: 100%; }
-        }
-        .status-success { color: #00ff88; }
-        .status-error { color: #ff4444; }
-        .status-running { color: #ffd700; }
 
-        /* Console de debug */
-        .debug-console {
+        .modal-close:hover {
+            color: var(--text-primary);
+        }
+
+        .modal-body {
+            padding: 24px;
+            max-height: 70vh;
+            overflow-y: auto;
+        }
+
+        /* Console */
+        .console {
             position: fixed;
             bottom: 0;
-            left: 0;
+            left: 260px;
             right: 0;
-            background: #0d0d12;
-            border-top: 2px solid #333;
-            z-index: 999;
+            background: var(--bg-secondary);
+            border-top: 1px solid var(--border);
+            z-index: 90;
             transition: height 0.3s ease;
         }
-        .debug-console.collapsed { height: 40px; }
-        .debug-console.expanded { height: 300px; }
-        .debug-header {
+
+        .console.collapsed { height: 44px; }
+        .console.expanded { height: 280px; }
+
+        .console-header {
+            padding: 12px 20px;
             display: flex;
-            justify-content: space-between;
             align-items: center;
-            padding: 8px 15px;
-            background: #1a1a2e;
+            justify-content: space-between;
             cursor: pointer;
-            border-bottom: 1px solid #333;
+            border-bottom: 1px solid var(--border);
         }
-        .debug-header:hover { background: #252540; }
-        .debug-title {
+
+        .console-header:hover {
+            background: var(--bg-tertiary);
+        }
+
+        .console-title {
             display: flex;
             align-items: center;
             gap: 10px;
-            font-weight: 600;
-            color: #667eea;
+            font-size: 0.85rem;
+            font-weight: 500;
         }
-        .debug-status {
-            display: inline-block;
-            width: 10px;
-            height: 10px;
-            border-radius: 50%;
-            background: #666;
-        }
-        .debug-status.running {
-            background: #ffd700;
-            animation: pulse 1s infinite;
-        }
-        .debug-status.success { background: #00ff88; }
-        .debug-status.error { background: #ff4444; }
-        .debug-controls { display: flex; gap: 10px; }
-        .debug-controls button {
-            background: #333;
-            border: none;
-            color: #888;
-            padding: 5px 10px;
-            border-radius: 4px;
-            cursor: pointer;
-            font-size: 0.8em;
-        }
-        .debug-controls button:hover { background: #444; color: white; }
-        .debug-body {
-            height: calc(100% - 40px);
+
+        .console-body {
+            height: calc(100% - 44px);
             overflow-y: auto;
-            padding: 10px 15px;
-            font-family: 'Courier New', monospace;
-            font-size: 12px;
+            padding: 12px 20px;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.8rem;
             line-height: 1.6;
         }
-        .debug-line {
-            color: #aaa;
-            white-space: pre-wrap;
-            word-break: break-all;
+
+        .log-line {
+            color: var(--text-secondary);
         }
-        .debug-line.info { color: #00ff88; }
-        .debug-line.warn { color: #ffd700; }
-        .debug-line.error { color: #ff4444; }
-        .debug-line.start { color: #667eea; font-weight: bold; }
-        .debug-line:hover { background: #1a1a2e; }
-        .container { padding-bottom: 60px; }
+
+        .log-line.success { color: var(--success); }
+        .log-line.error { color: var(--danger); }
+        .log-line.warning { color: var(--warning); }
+        .log-line.info { color: var(--info); }
+
+        /* Tabs */
+        .tabs {
+            display: flex;
+            gap: 4px;
+            background: var(--bg-tertiary);
+            padding: 4px;
+            border-radius: 8px;
+            margin-bottom: 20px;
+        }
+
+        .tab {
+            padding: 10px 20px;
+            border: none;
+            background: transparent;
+            color: var(--text-secondary);
+            font-size: 0.85rem;
+            cursor: pointer;
+            border-radius: 6px;
+            transition: all 0.15s;
+        }
+
+        .tab:hover {
+            color: var(--text-primary);
+        }
+
+        .tab.active {
+            background: var(--accent);
+            color: white;
+        }
+
+        /* Toolbar */
+        .toolbar {
+            display: flex;
+            gap: 12px;
+            margin-bottom: 20px;
+            flex-wrap: wrap;
+            align-items: center;
+        }
+
+        .search-box {
+            flex: 1;
+            min-width: 250px;
+            position: relative;
+        }
+
+        .search-box .input {
+            padding-left: 44px;
+        }
+
+        .search-box .icon {
+            position: absolute;
+            left: 16px;
+            top: 50%;
+            transform: translateY(-50%);
+            color: var(--text-muted);
+        }
+
+        /* Empty State */
+        .empty-state {
+            text-align: center;
+            padding: 60px 20px;
+            color: var(--text-muted);
+        }
+
+        .empty-state .icon {
+            font-size: 3rem;
+            margin-bottom: 16px;
+        }
+
+        /* Realtime Panel */
+        .realtime-panel {
+            background: var(--bg-tertiary);
+            border-radius: 8px;
+            padding: 20px;
+            margin-bottom: 24px;
+        }
+
+        .realtime-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 16px;
+        }
+
+        .realtime-status {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+
+        /* Page Sections */
+        .page { display: none; }
+        .page.active { display: block; }
+
+        /* Scrollbar */
+        ::-webkit-scrollbar {
+            width: 8px;
+            height: 8px;
+        }
+
+        ::-webkit-scrollbar-track {
+            background: var(--bg-primary);
+        }
+
+        ::-webkit-scrollbar-thumb {
+            background: var(--border);
+            border-radius: 4px;
+        }
+
+        ::-webkit-scrollbar-thumb:hover {
+            background: var(--text-muted);
+        }
+
+        /* Responsive */
+        @media (max-width: 1024px) {
+            .sidebar {
+                width: 70px;
+            }
+            .sidebar .logo span,
+            .sidebar .nav-section-title,
+            .sidebar .nav-item span:not(.icon) {
+                display: none;
+            }
+            .main {
+                margin-left: 70px;
+            }
+            .console {
+                left: 70px;
+            }
+        }
+
+        @media (max-width: 768px) {
+            .sidebar {
+                display: none;
+            }
+            .main {
+                margin-left: 0;
+            }
+            .console {
+                left: 0;
+            }
+            .content {
+                padding: 16px;
+            }
+            .stats-grid {
+                grid-template-columns: repeat(2, 1fr);
+            }
+        }
     </style>
 </head>
 <body>
-    <div class="container">
-        <h1>Solscan Analyzer Dashboard v2.0 <span class="refresh-indicator" id="refresh-indicator"></span></h1>
+    <!-- Sidebar -->
+    <aside class="sidebar">
+        <div class="logo">
+            <h1>Solscan Analyzer</h1>
+            <span>Pro v4.0</span>
+        </div>
+        <nav class="nav">
+            <div class="nav-section">
+                <div class="nav-section-title">Principal</div>
+                <div class="nav-item active" onclick="showPage('dashboard')">
+                    <span class="icon">📊</span>
+                    <span>Dashboard</span>
+                </div>
+                <div class="nav-item" onclick="showPage('analyze')">
+                    <span class="icon">🔍</span>
+                    <span>Analyser Token</span>
+                </div>
+            </div>
+            <div class="nav-section">
+                <div class="nav-section-title">Données</div>
+                <div class="nav-item" onclick="showPage('traders')">
+                    <span class="icon">👥</span>
+                    <span>Top Traders</span>
+                </div>
+                <div class="nav-item" onclick="showPage('recurring')">
+                    <span class="icon">🔄</span>
+                    <span>Récurrents</span>
+                </div>
+                <div class="nav-item" onclick="showPage('early')">
+                    <span class="icon">🚀</span>
+                    <span>Early Buyers</span>
+                </div>
+                <div class="nav-item" onclick="showPage('tokens')">
+                    <span class="icon">🪙</span>
+                    <span>Tokens</span>
+                </div>
+            </div>
+            <div class="nav-section">
+                <div class="nav-section-title">Surveillance</div>
+                <div class="nav-item" onclick="showPage('watchlist')">
+                    <span class="icon">👁️</span>
+                    <span>Watchlist</span>
+                    <span class="badge" id="watchlist-badge">0</span>
+                </div>
+                <div class="nav-item" onclick="showPage('realtime')">
+                    <span class="icon">⚡</span>
+                    <span>Temps Réel</span>
+                </div>
+                <div class="nav-item" onclick="showPage('alerts')">
+                    <span class="icon">🔔</span>
+                    <span>Alertes</span>
+                </div>
+            </div>
+            <div class="nav-section">
+                <div class="nav-section-title">Outils</div>
+                <div class="nav-item" onclick="showPage('manipulation')">
+                    <span class="icon">⚠️</span>
+                    <span>Détecteur Scam</span>
+                </div>
+                <div class="nav-item" onclick="exportData()">
+                    <span class="icon">📥</span>
+                    <span>Exporter CSV</span>
+                </div>
+            </div>
+        </nav>
+    </aside>
 
-        <!-- Formulaire d'analyse -->
-        <div class="analyze-form" id="analyze-form">
-            <input type="text" id="token-input" placeholder="Entrez l'adresse du token à analyser..." class="search" style="flex:2">
-            <button class="btn" onclick="startAnalysis()" id="analyze-btn">Analyser</button>
-            <div id="analyze-status" style="display:none; margin-left:15px; padding:10px; background:#1a1a2e; border-radius:8px; flex:1">
-                <span id="status-text">...</span>
+    <!-- Main Content -->
+    <main class="main">
+        <!-- Header -->
+        <header class="header">
+            <div class="header-left">
+                <h2 class="page-title" id="page-title">Dashboard</h2>
+            </div>
+            <div class="header-right">
+                <div class="status-indicator" id="analysis-indicator" style="display:none">
+                    <span class="status-dot pulse warning"></span>
+                    <span>Analyse en cours...</span>
+                </div>
+                <div class="status-indicator">
+                    <span class="status-dot" id="connection-status"></span>
+                    <span>Connecté</span>
+                </div>
+            </div>
+        </header>
+
+        <!-- Content -->
+        <div class="content" id="content">
+            <!-- Dashboard Page -->
+            <div class="page active" id="page-dashboard">
+                <div class="stats-grid" id="stats-grid">
+                    <div class="stat-card">
+                        <div class="label">Tokens Analysés</div>
+                        <div class="value" id="stat-tokens">-</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="label">Traders Trackés</div>
+                        <div class="value" id="stat-traders">-</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="label">Traders Récurrents</div>
+                        <div class="value" id="stat-recurring">-</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="label">Early Buyers</div>
+                        <div class="value" id="stat-early">-</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="label">Profit Réalisé (SOL)</div>
+                        <div class="value success" id="stat-profit">-</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="label">Profit Non-Réalisé</div>
+                        <div class="value warning" id="stat-unrealized">-</div>
+                    </div>
+                </div>
+
+                <!-- Quick Analyze -->
+                <div class="analyze-box">
+                    <h3>🔍 Analyse Rapide</h3>
+                    <div class="analyze-form">
+                        <div class="input-group">
+                            <input type="text" class="input" id="quick-token-input" placeholder="Entrez l'adresse du token à analyser...">
+                        </div>
+                        <button class="btn btn-primary" onclick="startQuickAnalysis()">
+                            Analyser
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Recent Activity -->
+                <div class="section">
+                    <div class="section-header">
+                        <h3 class="section-title">🏆 Top 10 Traders</h3>
+                        <button class="btn btn-secondary btn-sm" onclick="showPage('traders')">Voir tout</button>
+                    </div>
+                    <div class="table-container">
+                        <table id="dashboard-traders-table">
+                            <thead>
+                                <tr>
+                                    <th>#</th>
+                                    <th>Adresse</th>
+                                    <th>Tokens</th>
+                                    <th>Win Rate</th>
+                                    <th>PnL Total</th>
+                                    <th>Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Analyze Page -->
+            <div class="page" id="page-analyze">
+                <div class="analyze-box" style="margin-bottom:0">
+                    <h3>🔍 Analyser un Token</h3>
+                    <p style="color:var(--text-muted);margin-bottom:16px;font-size:0.9rem">
+                        Entrez l'adresse d'un token Solana pour analyser toutes ses transactions et identifier les traders profitables.
+                    </p>
+                    <div class="analyze-form">
+                        <div class="input-group">
+                            <input type="text" class="input" id="analyze-token-input" placeholder="Adresse du token (ex: DzvTt6hb9AGTsov7Tz2Fk9DfiKN1AfSMZgJMPYMnpump)">
+                        </div>
+                        <button class="btn btn-primary" id="analyze-btn" onclick="startAnalysis()">
+                            Lancer l'Analyse
+                        </button>
+                    </div>
+                    <div id="analyze-progress" style="display:none;margin-top:20px">
+                        <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px">
+                            <span class="status-dot pulse warning"></span>
+                            <span id="analyze-status-text">Initialisation...</span>
+                        </div>
+                        <div class="risk-bar">
+                            <div class="risk-bar-fill medium" style="width:0%;animation:progress 2s infinite"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Traders Page -->
+            <div class="page" id="page-traders">
+                <div class="toolbar">
+                    <div class="search-box">
+                        <span class="icon">🔍</span>
+                        <input type="text" class="input" id="traders-search" placeholder="Rechercher un trader..." oninput="filterTraders()">
+                    </div>
+                    <button class="btn btn-secondary" onclick="loadTraders()">Actualiser</button>
+                    <button class="btn btn-secondary" onclick="exportCSV('traders')">Export CSV</button>
+                </div>
+                <div class="section">
+                    <div class="table-container">
+                        <table id="traders-table">
+                            <thead>
+                                <tr>
+                                    <th>#</th>
+                                    <th>Adresse</th>
+                                    <th>Tokens</th>
+                                    <th>Win Rate</th>
+                                    <th>PnL Réalisé</th>
+                                    <th>PnL Non-Réalisé</th>
+                                    <th>PnL Total</th>
+                                    <th>Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Recurring Page -->
+            <div class="page" id="page-recurring">
+                <div class="toolbar">
+                    <div class="search-box">
+                        <span class="icon">🔍</span>
+                        <input type="text" class="input" id="recurring-search" placeholder="Rechercher..." oninput="filterRecurring()">
+                    </div>
+                </div>
+                <div class="section">
+                    <div class="section-header">
+                        <h3 class="section-title">Traders Récurrents (présents sur 2+ tokens)</h3>
+                    </div>
+                    <div class="table-container">
+                        <table id="recurring-table">
+                            <thead>
+                                <tr>
+                                    <th>#</th>
+                                    <th>Adresse</th>
+                                    <th>Tokens</th>
+                                    <th>Wins</th>
+                                    <th>Win Rate</th>
+                                    <th>PnL Total</th>
+                                    <th>ROI Moyen</th>
+                                    <th>Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Early Buyers Page -->
+            <div class="page" id="page-early">
+                <div class="toolbar">
+                    <div class="search-box">
+                        <span class="icon">🔍</span>
+                        <input type="text" class="input" id="early-search" placeholder="Rechercher..." oninput="filterEarly()">
+                    </div>
+                    <select class="input" style="width:auto" id="early-token-filter" onchange="loadEarlyBuyers()">
+                        <option value="">Tous les tokens</option>
+                    </select>
+                </div>
+                <div class="section">
+                    <div class="section-header">
+                        <h3 class="section-title">🚀 Early Buyers (achat dans les 5 premières minutes)</h3>
+                    </div>
+                    <div class="table-container">
+                        <table id="early-table">
+                            <thead>
+                                <tr>
+                                    <th>#</th>
+                                    <th>Trader</th>
+                                    <th>Token</th>
+                                    <th>Dépensé</th>
+                                    <th>PnL Réalisé</th>
+                                    <th>Status</th>
+                                    <th>Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Tokens Page -->
+            <div class="page" id="page-tokens">
+                <div class="toolbar">
+                    <div class="search-box">
+                        <span class="icon">🔍</span>
+                        <input type="text" class="input" id="tokens-search" placeholder="Rechercher un token..." oninput="filterTokens()">
+                    </div>
+                    <button class="btn btn-secondary" onclick="exportCSV('tokens')">Export CSV</button>
+                </div>
+                <div class="section">
+                    <div class="table-container">
+                        <table id="tokens-table">
+                            <thead>
+                                <tr>
+                                    <th>#</th>
+                                    <th>Adresse</th>
+                                    <th>Nom</th>
+                                    <th>Symbole</th>
+                                    <th>Prix (SOL)</th>
+                                    <th>Wallets</th>
+                                    <th>Holders</th>
+                                    <th>Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Watchlist Page -->
+            <div class="page" id="page-watchlist">
+                <div class="toolbar">
+                    <div class="input-group" style="flex:1">
+                        <input type="text" class="input" id="watchlist-add-address" placeholder="Adresse du wallet à surveiller">
+                    </div>
+                    <input type="text" class="input" style="width:150px" id="watchlist-add-label" placeholder="Label (optionnel)">
+                    <button class="btn btn-success" onclick="addToWatchlist()">+ Ajouter</button>
+                </div>
+                <div class="section">
+                    <div class="section-header">
+                        <h3 class="section-title">👁️ Wallets Surveillés</h3>
+                    </div>
+                    <div class="table-container">
+                        <table id="watchlist-table">
+                            <thead>
+                                <tr>
+                                    <th>#</th>
+                                    <th>Adresse</th>
+                                    <th>Label</th>
+                                    <th>Tokens</th>
+                                    <th>Win Rate</th>
+                                    <th>PnL Total</th>
+                                    <th>Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Realtime Page -->
+            <div class="page" id="page-realtime">
+                <div class="realtime-panel">
+                    <div class="realtime-header">
+                        <div class="realtime-status">
+                            <span class="status-dot" id="realtime-status-dot"></span>
+                            <span id="realtime-status-text">Inactif</span>
+                        </div>
+                        <div>
+                            <button class="btn btn-success btn-sm" id="realtime-start-btn" onclick="startRealtimeMonitor()">
+                                Démarrer
+                            </button>
+                            <button class="btn btn-danger btn-sm" id="realtime-stop-btn" onclick="stopRealtimeMonitor()" style="display:none">
+                                Arrêter
+                            </button>
+                        </div>
+                    </div>
+                    <p style="color:var(--text-muted);font-size:0.9rem;margin-bottom:16px">
+                        Le monitoring temps réel surveille les wallets de votre watchlist et vous alerte instantanément quand ils effectuent un trade.
+                    </p>
+                    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px">
+                        <div class="stat-card">
+                            <div class="label">Wallets Surveillés</div>
+                            <div class="value" id="realtime-wallets">0</div>
+                        </div>
+                        <div class="stat-card">
+                            <div class="label">Mode</div>
+                            <div class="value" id="realtime-mode">-</div>
+                        </div>
+                        <div class="stat-card">
+                            <div class="label">Trades Détectés</div>
+                            <div class="value" id="realtime-trades">0</div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="section">
+                    <div class="section-header">
+                        <h3 class="section-title">📋 Instructions</h3>
+                    </div>
+                    <div class="section-body">
+                        <p style="margin-bottom:16px">Pour lancer le monitoring temps réel en ligne de commande:</p>
+                        <pre style="background:var(--bg-primary);padding:16px;border-radius:8px;font-size:0.85rem;overflow-x:auto">
+# Mode WebSocket (latence ~50ms)
+python realtime_watchlist.py realtime
+
+# Mode Polling (plus stable, intervalle configurable)
+python realtime_watchlist.py polling 30
+
+# Écouter les nouveaux tokens pump.fun
+python realtime_listener.py</pre>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Alerts Page -->
+            <div class="page" id="page-alerts">
+                <div class="section">
+                    <div class="section-header">
+                        <h3 class="section-title">🔔 Alertes Récentes</h3>
+                    </div>
+                    <div class="table-container">
+                        <table id="alerts-table">
+                            <thead>
+                                <tr>
+                                    <th>Date</th>
+                                    <th>Type</th>
+                                    <th>Trader</th>
+                                    <th>Token</th>
+                                    <th>Status</th>
+                                </tr>
+                            </thead>
+                            <tbody></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Manipulation Detector Page -->
+            <div class="page" id="page-manipulation">
+                <div class="analyze-box">
+                    <h3>⚠️ Détecteur de Manipulation / Scam</h3>
+                    <p style="color:var(--text-muted);margin-bottom:16px;font-size:0.9rem">
+                        Analysez un token pour détecter les signes de manipulation: achats coordonnés, bundles, concentration anormale...
+                    </p>
+                    <div class="analyze-form">
+                        <div class="input-group">
+                            <input type="text" class="input" id="manipulation-token-input" placeholder="Adresse du token à analyser">
+                        </div>
+                        <button class="btn btn-warning" id="manipulation-btn" onclick="analyzeManipulation()">
+                            Analyser le Risque
+                        </button>
+                    </div>
+                </div>
+
+                <div id="manipulation-result" style="display:none">
+                    <div class="risk-meter" id="risk-meter">
+                        <div class="risk-score">
+                            <div class="number" id="risk-score-value">0</div>
+                            <div class="label">Score</div>
+                        </div>
+                        <div class="risk-bar-container">
+                            <div style="display:flex;justify-content:space-between;margin-bottom:8px">
+                                <span style="font-size:0.85rem;font-weight:600" id="risk-level">-</span>
+                                <span style="font-size:0.85rem;color:var(--text-muted)" id="risk-score-percent">0/100</span>
+                            </div>
+                            <div class="risk-bar">
+                                <div class="risk-bar-fill" id="risk-bar-fill" style="width:0%"></div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="risk-details" id="risk-details"></div>
+                </div>
             </div>
         </div>
+    </main>
 
-        <div class="stats" id="stats">
-            <div class="stat-card">
-                <div class="stat-value" id="total-tokens">-</div>
-                <div class="stat-label">Tokens Analyses</div>
+    <!-- Console -->
+    <div class="console collapsed" id="console">
+        <div class="console-header" onclick="toggleConsole()">
+            <div class="console-title">
+                <span class="status-dot" id="console-status-dot"></span>
+                <span>Console</span>
+                <span style="color:var(--text-muted);font-weight:normal" id="console-status-text"></span>
             </div>
-            <div class="stat-card">
-                <div class="stat-value" id="total-traders">-</div>
-                <div class="stat-label">Traders Trackes</div>
-            </div>
-            <div class="stat-card">
-                <div class="stat-value" id="recurring-traders">-</div>
-                <div class="stat-label">Traders Recurrents</div>
-            </div>
-            <div class="stat-card">
-                <div class="stat-value" id="total-profit">-</div>
-                <div class="stat-label">Profit Realise (SOL)</div>
-            </div>
-            <div class="stat-card">
-                <div class="stat-value secondary" id="total-unrealized">-</div>
-                <div class="stat-label">Profit Non-Realise (SOL)</div>
-            </div>
-            <div class="stat-card">
-                <div class="stat-value" id="total-early">-</div>
-                <div class="stat-label">Early Buyers</div>
+            <div>
+                <button class="btn btn-secondary btn-sm" onclick="event.stopPropagation();clearConsole()">Effacer</button>
+                <span id="console-toggle">▲</span>
             </div>
         </div>
-
-        <div class="tabs">
-            <button class="tab active" onclick="showTab('traders')">Top Traders</button>
-            <button class="tab" onclick="showTab('recurring')">Recurrents</button>
-            <button class="tab" onclick="showTab('early')">Early Buyers</button>
-            <button class="tab" onclick="showTab('tokens')">Tokens</button>
-            <button class="tab" onclick="showTab('watchlist')">Watchlist</button>
-        </div>
-
-        <div class="toolbar">
-            <input type="text" class="search" id="search" placeholder="Rechercher une adresse..." oninput="filterTable()">
-            <div class="auto-refresh">
-                <label>Auto-refresh:</label>
-                <input type="number" id="refresh-interval" value="30" min="5" max="300">
-                <span>sec</span>
-                <button class="btn btn-secondary" onclick="toggleAutoRefresh()" id="auto-refresh-btn">Activer</button>
-            </div>
-            <button class="btn btn-secondary" onclick="exportCSV('traders')">Export Traders CSV</button>
-            <button class="btn btn-secondary" onclick="exportCSV('tokens')">Export Tokens CSV</button>
-        </div>
-
-        <div id="content">
-            <div class="loading">Chargement...</div>
+        <div class="console-body" id="console-body">
+            <div class="log-line">En attente...</div>
         </div>
     </div>
 
-    <!-- Console de debug -->
-    <div class="debug-console collapsed" id="debug-console">
-        <div class="debug-header" onclick="toggleDebugConsole()">
-            <div class="debug-title">
-                <span class="debug-status" id="debug-status-indicator"></span>
-                <span>Console de Debug</span>
-                <span id="debug-status-text" style="color:#888;font-weight:normal;font-size:0.9em"></span>
-            </div>
-            <div class="debug-controls">
-                <button onclick="event.stopPropagation(); clearDebugLogs()">Effacer</button>
-                <button onclick="event.stopPropagation(); copyDebugLogs()">Copier</button>
-                <span id="debug-toggle-icon">▲</span>
-            </div>
-        </div>
-        <div class="debug-body" id="debug-body">
-            <div class="debug-line">En attente d'une analyse...</div>
-        </div>
-    </div>
-
-    <!-- Modal pour les details -->
-    <div class="modal" id="modal">
-        <div class="modal-content">
+    <!-- Modal -->
+    <div class="modal-overlay" id="modal-overlay" onclick="closeModal(event)">
+        <div class="modal" onclick="event.stopPropagation()">
             <div class="modal-header">
-                <div class="modal-title" id="modal-title">Detail</div>
-                <button class="close-btn" onclick="closeModal()">&times;</button>
+                <h3 class="modal-title" id="modal-title">Détail</h3>
+                <button class="modal-close" onclick="closeModal()">&times;</button>
             </div>
-            <div id="modal-body"></div>
+            <div class="modal-body" id="modal-body"></div>
         </div>
     </div>
 
     <script>
-        let currentTab = 'traders';
-        let allData = { traders: [], recurring: [], tokens: [], early: [], watchlist: [] };
-        let autoRefreshInterval = null;
-        let autoRefreshEnabled = false;
+        // State
+        let currentPage = 'dashboard';
+        let allData = {
+            traders: [],
+            recurring: [],
+            tokens: [],
+            early: [],
+            watchlist: [],
+            alerts: []
+        };
+        let consoleExpanded = false;
+        let analysisInterval = null;
 
+        // Navigation
+        function showPage(page) {
+            currentPage = page;
+
+            // Update nav
+            document.querySelectorAll('.nav-item').forEach(item => {
+                item.classList.remove('active');
+                if (item.textContent.toLowerCase().includes(getPageName(page))) {
+                    item.classList.add('active');
+                }
+            });
+            document.querySelector(`.nav-item[onclick="showPage('${page}')"]`)?.classList.add('active');
+
+            // Update page title
+            const titles = {
+                dashboard: 'Dashboard',
+                analyze: 'Analyser Token',
+                traders: 'Top Traders',
+                recurring: 'Traders Récurrents',
+                early: 'Early Buyers',
+                tokens: 'Tokens Analysés',
+                watchlist: 'Watchlist',
+                realtime: 'Monitoring Temps Réel',
+                alerts: 'Alertes',
+                manipulation: 'Détecteur de Manipulation'
+            };
+            document.getElementById('page-title').textContent = titles[page] || page;
+
+            // Show page
+            document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+            document.getElementById('page-' + page)?.classList.add('active');
+
+            // Load data
+            loadPageData(page);
+        }
+
+        function getPageName(page) {
+            const names = {
+                dashboard: 'dashboard',
+                analyze: 'analyser',
+                traders: 'traders',
+                recurring: 'récurrents',
+                early: 'early',
+                tokens: 'tokens',
+                watchlist: 'watchlist',
+                realtime: 'temps réel',
+                alerts: 'alertes',
+                manipulation: 'scam'
+            };
+            return names[page] || page;
+        }
+
+        // Data Loading
         async function loadStats() {
             try {
                 const res = await fetch('/api/stats');
                 const stats = await res.json();
-                document.getElementById('total-tokens').textContent = stats.total_tokens || 0;
-                document.getElementById('total-traders').textContent = stats.total_traders || 0;
-                document.getElementById('recurring-traders').textContent = stats.recurring_traders || 0;
-                document.getElementById('total-profit').textContent = (stats.total_profit_sol || 0).toFixed(2);
-                document.getElementById('total-unrealized').textContent = (stats.total_unrealized_profit_sol || 0).toFixed(2);
-                document.getElementById('total-early').textContent = stats.total_early_buyers || 0;
+                document.getElementById('stat-tokens').textContent = stats.total_tokens || 0;
+                document.getElementById('stat-traders').textContent = stats.total_traders || 0;
+                document.getElementById('stat-recurring').textContent = stats.recurring_traders || 0;
+                document.getElementById('stat-early').textContent = stats.total_early_buyers || 0;
+                document.getElementById('stat-profit').textContent = (stats.total_profit_sol || 0).toFixed(2);
+                document.getElementById('stat-unrealized').textContent = (stats.total_unrealized_profit_sol || 0).toFixed(2);
             } catch (e) {
                 console.error('Error loading stats:', e);
             }
         }
 
-        async function loadData() {
+        async function loadPageData(page) {
+            switch(page) {
+                case 'dashboard':
+                    loadStats();
+                    loadDashboardTraders();
+                    break;
+                case 'traders':
+                    loadTraders();
+                    break;
+                case 'recurring':
+                    loadRecurring();
+                    break;
+                case 'early':
+                    loadEarlyBuyers();
+                    loadTokensForFilter();
+                    break;
+                case 'tokens':
+                    loadTokens();
+                    break;
+                case 'watchlist':
+                    loadWatchlist();
+                    break;
+                case 'realtime':
+                    loadRealtimeStatus();
+                    break;
+                case 'alerts':
+                    loadAlerts();
+                    break;
+            }
+        }
+
+        async function loadDashboardTraders() {
             try {
-                const [traders, recurring, tokens, early, watchlist] = await Promise.all([
-                    fetch('/api/traders?limit=200').then(r => r.json()),
-                    fetch('/api/recurring').then(r => r.json()),
-                    fetch('/api/tokens').then(r => r.json()),
-                    fetch('/api/early-buyers').then(r => r.json()),
-                    fetch('/api/watchlist').then(r => r.json())
-                ]);
-                allData = { traders, recurring, tokens, early, watchlist };
-                renderTable();
+                const res = await fetch('/api/traders?limit=10');
+                allData.traders = await res.json();
+                renderDashboardTraders();
             } catch (e) {
-                document.getElementById('content').innerHTML = '<div class="loading">Erreur de chargement</div>';
+                console.error(e);
             }
         }
 
-        function showTab(tab) {
-            currentTab = tab;
-            document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-            event.target.classList.add('active');
-            renderTable();
-        }
-
-        function filterTable() {
-            renderTable();
-        }
-
-        function renderTable() {
-            const search = document.getElementById('search').value.toLowerCase();
-            const content = document.getElementById('content');
-            let data = allData[currentTab] || [];
-
-            if (search) {
-                data = data.filter(d =>
-                    (d.address || '').toLowerCase().includes(search) ||
-                    (d.trader_address || '').toLowerCase().includes(search) ||
-                    (d.name || '').toLowerCase().includes(search) ||
-                    (d.symbol || '').toLowerCase().includes(search) ||
-                    (d.label || '').toLowerCase().includes(search)
-                );
-            }
-
-            if (currentTab === 'traders' || currentTab === 'recurring') {
-                content.innerHTML = renderTradersTable(data);
-            } else if (currentTab === 'tokens') {
-                content.innerHTML = renderTokensTable(data);
-            } else if (currentTab === 'early') {
-                content.innerHTML = renderEarlyBuyersTable(data);
-            } else if (currentTab === 'watchlist') {
-                content.innerHTML = renderWatchlistTable(data);
+        async function loadTraders() {
+            try {
+                const res = await fetch('/api/traders?limit=200');
+                allData.traders = await res.json();
+                renderTraders();
+            } catch (e) {
+                console.error(e);
             }
         }
 
-        function renderTradersTable(data) {
-            if (!data.length) return '<div class="loading">Aucun trader trouve</div>';
+        async function loadRecurring() {
+            try {
+                const res = await fetch('/api/recurring');
+                allData.recurring = await res.json();
+                renderRecurring();
+            } catch (e) {
+                console.error(e);
+            }
+        }
 
-            let html = `<table>
-                <thead>
-                    <tr>
-                        <th>#</th>
-                        <th>Adresse</th>
-                        <th>Tokens</th>
-                        <th>Win Rate</th>
-                        <th>PnL Realise</th>
-                        <th>PnL Non-Realise</th>
-                        <th>PnL Total</th>
-                        <th>Actions</th>
-                    </tr>
-                </thead>
-                <tbody>`;
+        async function loadEarlyBuyers() {
+            try {
+                const token = document.getElementById('early-token-filter')?.value || '';
+                const url = token ? `/api/early-buyers?token=${token}` : '/api/early-buyers';
+                const res = await fetch(url);
+                allData.early = await res.json();
+                renderEarly();
+            } catch (e) {
+                console.error(e);
+            }
+        }
 
-            data.forEach((t, i) => {
-                const totalPnl = (t.total_pnl_sol || 0) + (t.total_unrealized_pnl_sol || 0);
-                const pnlClass = totalPnl >= 0 ? 'positive' : 'negative';
-                html += `<tr>
-                    <td>${i + 1}</td>
-                    <td>
-                        <span class="address" onclick="showTraderDetail('${t.address}')">${t.address}</span>
-                        <button class="copy-btn" onclick="copyAddress('${t.address}')">Copy</button>
-                    </td>
+        async function loadTokens() {
+            try {
+                const res = await fetch('/api/tokens');
+                allData.tokens = await res.json();
+                renderTokens();
+            } catch (e) {
+                console.error(e);
+            }
+        }
+
+        async function loadTokensForFilter() {
+            try {
+                const res = await fetch('/api/tokens');
+                const tokens = await res.json();
+                const select = document.getElementById('early-token-filter');
+                select.innerHTML = '<option value="">Tous les tokens</option>';
+                tokens.forEach(t => {
+                    select.innerHTML += `<option value="${t.address}">${t.symbol || t.address.slice(0,12)}</option>`;
+                });
+            } catch (e) {}
+        }
+
+        async function loadWatchlist() {
+            try {
+                const res = await fetch('/api/watchlist');
+                allData.watchlist = await res.json();
+                renderWatchlist();
+                document.getElementById('watchlist-badge').textContent = allData.watchlist.length;
+            } catch (e) {
+                console.error(e);
+            }
+        }
+
+        async function loadRealtimeStatus() {
+            try {
+                const res = await fetch('/api/realtime/status');
+                const status = await res.json();
+                document.getElementById('realtime-wallets').textContent = status.watchlist_count || 0;
+                document.getElementById('realtime-mode').textContent = status.mode || '-';
+                document.getElementById('realtime-trades').textContent = status.trades_detected || 0;
+
+                const dot = document.getElementById('realtime-status-dot');
+                const text = document.getElementById('realtime-status-text');
+                if (status.running) {
+                    dot.classList.add('pulse');
+                    dot.style.background = 'var(--success)';
+                    text.textContent = 'Actif';
+                    document.getElementById('realtime-start-btn').style.display = 'none';
+                    document.getElementById('realtime-stop-btn').style.display = 'inline-flex';
+                } else {
+                    dot.classList.remove('pulse');
+                    dot.style.background = 'var(--text-muted)';
+                    text.textContent = 'Inactif';
+                    document.getElementById('realtime-start-btn').style.display = 'inline-flex';
+                    document.getElementById('realtime-stop-btn').style.display = 'none';
+                }
+            } catch (e) {}
+        }
+
+        async function loadAlerts() {
+            try {
+                const res = await fetch('/api/alerts');
+                allData.alerts = await res.json();
+                renderAlerts();
+            } catch (e) {
+                console.error(e);
+            }
+        }
+
+        // Renderers
+        function renderDashboardTraders() {
+            const tbody = document.querySelector('#dashboard-traders-table tbody');
+            if (!allData.traders.length) {
+                tbody.innerHTML = '<tr><td colspan="6" class="empty-state">Aucun trader trouvé</td></tr>';
+                return;
+            }
+            tbody.innerHTML = allData.traders.slice(0,10).map((t, i) => {
+                const total = (t.total_pnl_sol || 0) + (t.total_unrealized_pnl_sol || 0);
+                return `<tr>
+                    <td>${i+1}</td>
+                    <td><span class="address" onclick="showTraderDetail('${t.address}')">${t.address.slice(0,16)}...</span></td>
                     <td>${t.tokens_analyzed}</td>
-                    <td>${(t.win_rate || 0).toFixed(1)}%</td>
-                    <td class="${t.total_pnl_sol >= 0 ? 'positive' : 'negative'}">${(t.total_pnl_sol || 0).toFixed(4)} SOL</td>
-                    <td class="${(t.total_unrealized_pnl_sol || 0) >= 0 ? 'positive' : 'neutral'}">${(t.total_unrealized_pnl_sol || 0).toFixed(4)} SOL</td>
-                    <td class="${pnlClass}"><strong>${totalPnl.toFixed(4)} SOL</strong></td>
+                    <td>${(t.win_rate||0).toFixed(1)}%</td>
+                    <td class="${total>=0?'':''}"><span class="badge ${total>=0?'badge-success':'badge-danger'}">${total.toFixed(2)} SOL</span></td>
                     <td>
-                        <button class="btn btn-secondary" onclick="showTraderDetail('${t.address}')">Detail</button>
-                        <button class="btn btn-success" onclick="addToWatchlist('${t.address}')">Watch</button>
+                        <button class="btn btn-secondary btn-sm" onclick="showTraderDetail('${t.address}')">Détail</button>
+                        <button class="btn btn-success btn-sm" onclick="quickAddToWatchlist('${t.address}')">+Watch</button>
                     </td>
                 </tr>`;
-            });
-
-            html += '</tbody></table>';
-            return html;
+            }).join('');
         }
 
-        function renderTokensTable(data) {
-            if (!data.length) return '<div class="loading">Aucun token analyse</div>';
+        function renderTraders() {
+            const search = document.getElementById('traders-search')?.value.toLowerCase() || '';
+            let data = allData.traders;
+            if (search) data = data.filter(t => t.address.toLowerCase().includes(search));
 
-            let html = `<table>
-                <thead>
-                    <tr>
-                        <th>#</th>
-                        <th>Adresse</th>
-                        <th>Nom</th>
-                        <th>Symbole</th>
-                        <th>Prix (SOL)</th>
-                        <th>Wallets</th>
-                        <th>Holders</th>
-                        <th>Actions</th>
-                    </tr>
-                </thead>
-                <tbody>`;
-
-            data.forEach((t, i) => {
-                html += `<tr>
-                    <td>${i + 1}</td>
-                    <td>
-                        <span class="address" onclick="showTokenDetail('${t.address}')">${t.address}</span>
-                        <button class="copy-btn" onclick="copyAddress('${t.address}')">Copy</button>
-                    </td>
-                    <td>${t.name || '-'}</td>
-                    <td>${t.symbol || '-'}</td>
-                    <td>${(t.current_price_sol || 0).toFixed(10)}</td>
-                    <td>${t.total_wallets}</td>
-                    <td>${t.total_holders}</td>
-                    <td>
-                        <button class="btn btn-secondary" onclick="showTokenDetail('${t.address}')">Traders</button>
-                    </td>
-                </tr>`;
-            });
-
-            html += '</tbody></table>';
-            return html;
-        }
-
-        function renderEarlyBuyersTable(data) {
-            if (!data.length) return '<div class="loading">Aucun early buyer trouve</div>';
-
-            let html = `<table>
-                <thead>
-                    <tr>
-                        <th>#</th>
-                        <th>Trader</th>
-                        <th>Token</th>
-                        <th>Depense (SOL)</th>
-                        <th>PnL Realise</th>
-                        <th>PnL Non-Realise</th>
-                        <th>Status</th>
-                        <th>Actions</th>
-                    </tr>
-                </thead>
-                <tbody>`;
-
-            data.forEach((t, i) => {
-                const totalPnl = (t.pnl_sol || 0) + (t.unrealized_pnl_sol || 0);
-                const status = t.is_holding ? '<span class="badge badge-hold">HOLD</span>' : '<span class="badge badge-sold">SOLD</span>';
-                html += `<tr>
-                    <td>${i + 1}</td>
-                    <td>
-                        <span class="address" onclick="showTraderDetail('${t.trader_address}')">${t.trader_address.slice(0,12)}...</span>
-                        <button class="copy-btn" onclick="copyAddress('${t.trader_address}')">Copy</button>
-                    </td>
-                    <td>${t.token_symbol} (${t.token_name.slice(0,15)})</td>
-                    <td>${(t.spent_sol || 0).toFixed(4)}</td>
-                    <td class="${t.pnl_sol >= 0 ? 'positive' : 'negative'}">${(t.pnl_sol || 0).toFixed(4)} SOL</td>
-                    <td class="${(t.unrealized_pnl_sol || 0) >= 0 ? 'positive' : 'neutral'}">${(t.unrealized_pnl_sol || 0).toFixed(4)} SOL</td>
-                    <td>${status}</td>
-                    <td>
-                        <button class="btn btn-success" onclick="addToWatchlist('${t.trader_address}')">Watch</button>
-                    </td>
-                </tr>`;
-            });
-
-            html += '</tbody></table>';
-            return html;
-        }
-
-        function renderWatchlistTable(data) {
-            if (!data.length) return '<div class="loading">Watchlist vide. Ajoutez des traders depuis les autres onglets.</div>';
-
-            let html = `<table>
-                <thead>
-                    <tr>
-                        <th>#</th>
-                        <th>Adresse</th>
-                        <th>Label</th>
-                        <th>Tokens</th>
-                        <th>Win Rate</th>
-                        <th>PnL Total</th>
-                        <th>Actions</th>
-                    </tr>
-                </thead>
-                <tbody>`;
-
-            data.forEach((t, i) => {
-                html += `<tr>
-                    <td>${i + 1}</td>
-                    <td>
-                        <span class="address" onclick="showTraderDetail('${t.address}')">${t.address}</span>
-                        <button class="copy-btn" onclick="copyAddress('${t.address}')">Copy</button>
-                    </td>
-                    <td>${t.label || '-'}</td>
+            const tbody = document.querySelector('#traders-table tbody');
+            if (!data.length) {
+                tbody.innerHTML = '<tr><td colspan="8" class="empty-state">Aucun trader trouvé</td></tr>';
+                return;
+            }
+            tbody.innerHTML = data.map((t, i) => {
+                const total = (t.total_pnl_sol || 0) + (t.total_unrealized_pnl_sol || 0);
+                return `<tr>
+                    <td>${i+1}</td>
+                    <td><span class="address" onclick="showTraderDetail('${t.address}')">${t.address}</span></td>
                     <td>${t.tokens_analyzed}</td>
-                    <td>${(t.win_rate || 0).toFixed(1)}%</td>
-                    <td class="${t.total_pnl_sol >= 0 ? 'positive' : 'negative'}">${(t.total_pnl_sol || 0).toFixed(4)} SOL</td>
+                    <td>${(t.win_rate||0).toFixed(1)}%</td>
+                    <td><span class="badge ${t.total_pnl_sol>=0?'badge-success':'badge-danger'}">${(t.total_pnl_sol||0).toFixed(4)}</span></td>
+                    <td><span class="badge badge-warning">${(t.total_unrealized_pnl_sol||0).toFixed(4)}</span></td>
+                    <td><strong class="${total>=0?'':'badge-danger'}">${total.toFixed(4)} SOL</strong></td>
                     <td>
-                        <button class="btn btn-secondary" onclick="showTraderDetail('${t.address}')">Detail</button>
-                        <button class="btn btn-danger" onclick="removeFromWatchlist('${t.address}')">Retirer</button>
+                        <button class="btn btn-secondary btn-sm" onclick="showTraderDetail('${t.address}')">Détail</button>
+                        <button class="btn btn-success btn-sm" onclick="quickAddToWatchlist('${t.address}')">+Watch</button>
                     </td>
                 </tr>`;
-            });
-
-            html += '</tbody></table>';
-            return html;
+            }).join('');
         }
 
+        function renderRecurring() {
+            const search = document.getElementById('recurring-search')?.value.toLowerCase() || '';
+            let data = allData.recurring;
+            if (search) data = data.filter(t => t.address.toLowerCase().includes(search));
+
+            const tbody = document.querySelector('#recurring-table tbody');
+            if (!data.length) {
+                tbody.innerHTML = '<tr><td colspan="8" class="empty-state">Aucun trader récurrent trouvé</td></tr>';
+                return;
+            }
+            tbody.innerHTML = data.map((t, i) => `<tr>
+                <td>${i+1}</td>
+                <td><span class="address" onclick="showTraderDetail('${t.address}')">${t.address}</span></td>
+                <td>${t.tokens_analyzed}</td>
+                <td>${t.profitable_trades}/${t.tokens_analyzed}</td>
+                <td>${(t.win_rate||0).toFixed(1)}%</td>
+                <td><span class="badge ${t.total_pnl_sol>=0?'badge-success':'badge-danger'}">${(t.total_pnl_sol||0).toFixed(4)} SOL</span></td>
+                <td>${(t.avg_roi||0).toFixed(1)}%</td>
+                <td>
+                    <button class="btn btn-secondary btn-sm" onclick="showTraderDetail('${t.address}')">Détail</button>
+                    <button class="btn btn-success btn-sm" onclick="quickAddToWatchlist('${t.address}')">+Watch</button>
+                </td>
+            </tr>`).join('');
+        }
+
+        function renderEarly() {
+            const search = document.getElementById('early-search')?.value.toLowerCase() || '';
+            let data = allData.early;
+            if (search) data = data.filter(t => t.trader_address.toLowerCase().includes(search) || (t.token_symbol||'').toLowerCase().includes(search));
+
+            const tbody = document.querySelector('#early-table tbody');
+            if (!data.length) {
+                tbody.innerHTML = '<tr><td colspan="7" class="empty-state">Aucun early buyer trouvé</td></tr>';
+                return;
+            }
+            tbody.innerHTML = data.map((t, i) => `<tr>
+                <td>${i+1}</td>
+                <td><span class="address" onclick="showTraderDetail('${t.trader_address}')">${t.trader_address.slice(0,16)}...</span></td>
+                <td>${t.token_symbol} (${(t.token_name||'').slice(0,12)})</td>
+                <td>${(t.spent_sol||0).toFixed(4)} SOL</td>
+                <td><span class="badge ${t.pnl_sol>=0?'badge-success':'badge-danger'}">${(t.pnl_sol||0).toFixed(4)} SOL</span></td>
+                <td><span class="badge ${t.is_holding?'badge-success':'badge-info'}">${t.is_holding?'HOLD':'SOLD'}</span></td>
+                <td>
+                    <button class="btn btn-success btn-sm" onclick="quickAddToWatchlist('${t.trader_address}')">+Watch</button>
+                </td>
+            </tr>`).join('');
+        }
+
+        function renderTokens() {
+            const search = document.getElementById('tokens-search')?.value.toLowerCase() || '';
+            let data = allData.tokens;
+            if (search) data = data.filter(t => t.address.toLowerCase().includes(search) || (t.name||'').toLowerCase().includes(search) || (t.symbol||'').toLowerCase().includes(search));
+
+            const tbody = document.querySelector('#tokens-table tbody');
+            if (!data.length) {
+                tbody.innerHTML = '<tr><td colspan="8" class="empty-state">Aucun token trouvé</td></tr>';
+                return;
+            }
+            tbody.innerHTML = data.map((t, i) => `<tr>
+                <td>${i+1}</td>
+                <td><span class="address" onclick="showTokenDetail('${t.address}')">${t.address}</span></td>
+                <td>${t.name||'-'}</td>
+                <td>${t.symbol||'-'}</td>
+                <td>${(t.current_price_sol||0).toFixed(10)}</td>
+                <td>${t.total_wallets}</td>
+                <td>${t.total_holders}</td>
+                <td>
+                    <button class="btn btn-secondary btn-sm" onclick="showTokenDetail('${t.address}')">Traders</button>
+                    <button class="btn btn-warning btn-sm" onclick="showManipulationForToken('${t.address}')">Risk</button>
+                </td>
+            </tr>`).join('');
+        }
+
+        function renderWatchlist() {
+            const tbody = document.querySelector('#watchlist-table tbody');
+            if (!allData.watchlist.length) {
+                tbody.innerHTML = '<tr><td colspan="7" class="empty-state">Watchlist vide. Ajoutez des traders depuis les autres pages.</td></tr>';
+                return;
+            }
+            tbody.innerHTML = allData.watchlist.map((t, i) => `<tr>
+                <td>${i+1}</td>
+                <td><span class="address" onclick="showTraderDetail('${t.address}')">${t.address}</span></td>
+                <td>${t.label||'-'}</td>
+                <td>${t.tokens_analyzed||0}</td>
+                <td>${(t.win_rate||0).toFixed(1)}%</td>
+                <td><span class="badge ${(t.total_pnl_sol||0)>=0?'badge-success':'badge-danger'}">${(t.total_pnl_sol||0).toFixed(4)} SOL</span></td>
+                <td>
+                    <button class="btn btn-secondary btn-sm" onclick="showTraderDetail('${t.address}')">Détail</button>
+                    <button class="btn btn-danger btn-sm" onclick="removeFromWatchlist('${t.address}')">Retirer</button>
+                </td>
+            </tr>`).join('');
+        }
+
+        function renderAlerts() {
+            const tbody = document.querySelector('#alerts-table tbody');
+            if (!allData.alerts || !allData.alerts.length) {
+                tbody.innerHTML = '<tr><td colspan="5" class="empty-state">Aucune alerte</td></tr>';
+                return;
+            }
+            tbody.innerHTML = allData.alerts.map(a => `<tr>
+                <td>${a.created_at || '-'}</td>
+                <td><span class="badge ${a.alert_type==='BUY'?'badge-success':'badge-danger'}">${a.alert_type}</span></td>
+                <td><span class="address">${(a.trader_address||'').slice(0,16)}...</span></td>
+                <td><span class="address">${(a.token_address||'').slice(0,16)}...</span></td>
+                <td><span class="badge ${a.sent?'badge-success':'badge-warning'}">${a.sent?'Envoyé':'En attente'}</span></td>
+            </tr>`).join('');
+        }
+
+        // Filter functions
+        function filterTraders() { renderTraders(); }
+        function filterRecurring() { renderRecurring(); }
+        function filterEarly() { renderEarly(); }
+        function filterTokens() { renderTokens(); }
+
+        // Analysis
+        async function startQuickAnalysis() {
+            const token = document.getElementById('quick-token-input').value.trim();
+            if (!token) { alert('Entrez une adresse de token'); return; }
+            document.getElementById('quick-token-input').value = '';
+            document.getElementById('analyze-token-input').value = token;
+            showPage('analyze');
+            startAnalysis();
+        }
+
+        async function startAnalysis() {
+            const token = document.getElementById('analyze-token-input').value.trim();
+            if (!token) { alert('Entrez une adresse de token'); return; }
+
+            const btn = document.getElementById('analyze-btn');
+            const progress = document.getElementById('analyze-progress');
+
+            btn.disabled = true;
+            btn.textContent = 'Analyse en cours...';
+            progress.style.display = 'block';
+            document.getElementById('analysis-indicator').style.display = 'flex';
+
+            // Expand console
+            if (!consoleExpanded) toggleConsole();
+
+            try {
+                const res = await fetch('/api/analyze', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({token})
+                });
+                const data = await res.json();
+
+                if (data.success) {
+                    analysisInterval = setInterval(checkAnalysisStatus, 1000);
+                } else {
+                    alert(data.message);
+                    resetAnalysisUI();
+                }
+            } catch (e) {
+                alert('Erreur: ' + e.message);
+                resetAnalysisUI();
+            }
+        }
+
+        async function checkAnalysisStatus() {
+            try {
+                const res = await fetch('/api/analyze/status');
+                const status = await res.json();
+
+                updateConsole(status.logs, status);
+                document.getElementById('analyze-status-text').textContent = status.progress || 'En cours...';
+
+                if (!status.running) {
+                    clearInterval(analysisInterval);
+                    resetAnalysisUI();
+
+                    if (status.completed) {
+                        loadStats();
+                        loadPageData(currentPage);
+                    }
+                }
+            } catch (e) {}
+        }
+
+        function resetAnalysisUI() {
+            document.getElementById('analyze-btn').disabled = false;
+            document.getElementById('analyze-btn').textContent = 'Lancer l\\'Analyse';
+            document.getElementById('analyze-progress').style.display = 'none';
+            document.getElementById('analysis-indicator').style.display = 'none';
+        }
+
+        // Manipulation Analysis
+        async function analyzeManipulation() {
+            const token = document.getElementById('manipulation-token-input').value.trim();
+            if (!token) { alert('Entrez une adresse de token'); return; }
+
+            const btn = document.getElementById('manipulation-btn');
+            btn.disabled = true;
+            btn.textContent = 'Analyse...';
+
+            try {
+                const res = await fetch('/api/manipulation/' + token);
+                const data = await res.json();
+
+                if (data.error) {
+                    alert('Erreur: ' + data.error);
+                } else {
+                    displayManipulationResult(data);
+                }
+            } catch (e) {
+                alert('Erreur: ' + e.message);
+            } finally {
+                btn.disabled = false;
+                btn.textContent = 'Analyser le Risque';
+            }
+        }
+
+        function displayManipulationResult(data) {
+            document.getElementById('manipulation-result').style.display = 'block';
+
+            const score = data.total_score;
+            const level = data.risk_level;
+            const levelColors = {
+                'SAFE': 'var(--success)',
+                'LOW': '#22c55e',
+                'MEDIUM': 'var(--warning)',
+                'HIGH': '#f97316',
+                'CRITICAL': 'var(--danger)'
+            };
+
+            document.getElementById('risk-score-value').textContent = score;
+            document.getElementById('risk-score-value').style.color = levelColors[level];
+            document.getElementById('risk-level').textContent = level;
+            document.getElementById('risk-level').style.color = levelColors[level];
+            document.getElementById('risk-score-percent').textContent = score + '/100';
+
+            const fill = document.getElementById('risk-bar-fill');
+            fill.style.width = score + '%';
+            fill.className = 'risk-bar-fill ' + level.toLowerCase();
+
+            document.getElementById('risk-details').innerHTML = `
+                <div class="risk-detail-item">
+                    <div class="value" style="color:${data.timing_cluster_score>50?'var(--danger)':'var(--success)'}">${data.timing_cluster_score}%</div>
+                    <div class="label">Timing Clusters</div>
+                </div>
+                <div class="risk-detail-item">
+                    <div class="value" style="color:${data.bundle_score>50?'var(--danger)':'var(--success)'}">${data.bundle_score}%</div>
+                    <div class="label">Bundles</div>
+                </div>
+                <div class="risk-detail-item">
+                    <div class="value" style="color:${data.uniform_amount_score>50?'var(--danger)':'var(--success)'}">${data.uniform_amount_score}%</div>
+                    <div class="label">Uniform Amounts</div>
+                </div>
+                <div class="risk-detail-item">
+                    <div class="value">${data.gini_coefficient.toFixed(3)}</div>
+                    <div class="label">Gini Coef</div>
+                </div>
+            `;
+        }
+
+        function showManipulationForToken(address) {
+            document.getElementById('manipulation-token-input').value = address;
+            showPage('manipulation');
+            analyzeManipulation();
+        }
+
+        // Modal
         async function showTraderDetail(address) {
-            document.getElementById('modal-title').textContent = 'Detail Trader: ' + address.slice(0,16) + '...';
-            document.getElementById('modal-body').innerHTML = '<div class="loading">Chargement...</div>';
-            document.getElementById('modal').classList.add('active');
+            document.getElementById('modal-title').textContent = 'Trader: ' + address.slice(0,20) + '...';
+            document.getElementById('modal-body').innerHTML = '<div class="empty-state">Chargement...</div>';
+            document.getElementById('modal-overlay').classList.add('active');
 
             try {
                 const res = await fetch('/api/trader/' + address);
                 const data = await res.json();
 
-                let totalRealized = 0;
-                let totalUnrealized = 0;
-                let wins = 0;
-
+                let totalRealized = 0, totalUnrealized = 0, wins = 0;
                 data.history.forEach(h => {
                     totalRealized += h.pnl_sol || 0;
                     totalUnrealized += h.unrealized_pnl_sol || 0;
                     if (h.pnl_sol > 0) wins++;
                 });
 
-                let html = `
-                    <div class="detail-stats">
-                        <div class="stat-card">
-                            <div class="stat-value">${data.history.length}</div>
-                            <div class="stat-label">Tokens</div>
-                        </div>
-                        <div class="stat-card">
-                            <div class="stat-value">${wins}/${data.history.length}</div>
-                            <div class="stat-label">Wins</div>
-                        </div>
-                        <div class="stat-card">
-                            <div class="stat-value ${totalRealized >= 0 ? 'positive' : 'negative'}">${totalRealized.toFixed(4)}</div>
-                            <div class="stat-label">PnL Realise (SOL)</div>
-                        </div>
-                        <div class="stat-card">
-                            <div class="stat-value secondary">${totalUnrealized.toFixed(4)}</div>
-                            <div class="stat-label">PnL Non-Realise (SOL)</div>
-                        </div>
+                document.getElementById('modal-body').innerHTML = `
+                    <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:20px">
+                        <div class="stat-card"><div class="label">Tokens</div><div class="value">${data.history.length}</div></div>
+                        <div class="stat-card"><div class="label">Wins</div><div class="value">${wins}/${data.history.length}</div></div>
+                        <div class="stat-card"><div class="label">PnL Réalisé</div><div class="value ${totalRealized>=0?'success':'danger'}">${totalRealized.toFixed(4)}</div></div>
+                        <div class="stat-card"><div class="label">PnL Non-Réalisé</div><div class="value warning">${totalUnrealized.toFixed(4)}</div></div>
                     </div>
-                    <p style="margin-bottom:15px">
-                        <button class="btn" onclick="copyAddress('${address}')">Copier Adresse Complete</button>
-                        ${data.in_watchlist ?
-                            '<button class="btn btn-danger" onclick="removeFromWatchlist(\\''+address+'\\')">Retirer de Watchlist</button>' :
-                            '<button class="btn btn-success" onclick="addToWatchlist(\\''+address+'\\')">Ajouter a Watchlist</button>'
+                    <div style="margin-bottom:20px">
+                        <button class="btn btn-secondary btn-sm" onclick="copyAddress('${address}')">Copier Adresse</button>
+                        ${data.in_watchlist
+                            ? `<button class="btn btn-danger btn-sm" onclick="removeFromWatchlist('${address}');closeModal()">Retirer de Watchlist</button>`
+                            : `<button class="btn btn-success btn-sm" onclick="quickAddToWatchlist('${address}')">Ajouter à Watchlist</button>`
                         }
-                    </p>
+                    </div>
                     <table>
-                        <thead>
-                            <tr>
-                                <th>Token</th>
-                                <th>Achete</th>
-                                <th>Vendu</th>
-                                <th>PnL Realise</th>
-                                <th>PnL Non-Realise</th>
-                                <th>Status</th>
-                            </tr>
-                        </thead>
-                        <tbody>`;
-
-                data.history.forEach(h => {
-                    const status = h.is_holding ? '<span class="badge badge-hold">HOLD</span>' : '<span class="badge badge-sold">SOLD</span>';
-                    const early = h.is_early_buyer ? '<span class="badge badge-early">EARLY</span>' : '';
-                    html += `<tr>
-                        <td>${h.token_symbol} ${early}</td>
-                        <td>${(h.total_spent_sol || 0).toFixed(4)} SOL</td>
-                        <td>${(h.total_received_sol || 0).toFixed(4)} SOL</td>
-                        <td class="${h.pnl_sol >= 0 ? 'positive' : 'negative'}">${(h.pnl_sol || 0).toFixed(4)} SOL</td>
-                        <td class="${(h.unrealized_pnl_sol || 0) >= 0 ? 'positive' : 'neutral'}">${(h.unrealized_pnl_sol || 0).toFixed(4)} SOL</td>
-                        <td>${status}</td>
-                    </tr>`;
-                });
-
-                html += '</tbody></table>';
-                document.getElementById('modal-body').innerHTML = html;
+                        <thead><tr><th>Token</th><th>Dépensé</th><th>Reçu</th><th>PnL</th><th>Status</th></tr></thead>
+                        <tbody>
+                            ${data.history.map(h => `<tr>
+                                <td>${h.token_symbol} ${h.is_early_buyer?'<span class="badge badge-warning">EARLY</span>':''}</td>
+                                <td>${(h.total_spent_sol||0).toFixed(4)} SOL</td>
+                                <td>${(h.total_received_sol||0).toFixed(4)} SOL</td>
+                                <td><span class="badge ${h.pnl_sol>=0?'badge-success':'badge-danger'}">${(h.pnl_sol||0).toFixed(4)}</span></td>
+                                <td><span class="badge ${h.is_holding?'badge-success':'badge-info'}">${h.is_holding?'HOLD':'SOLD'}</span></td>
+                            </tr>`).join('')}
+                        </tbody>
+                    </table>
+                `;
             } catch (e) {
-                document.getElementById('modal-body').innerHTML = '<div class="loading">Erreur de chargement</div>';
+                document.getElementById('modal-body').innerHTML = '<div class="empty-state">Erreur de chargement</div>';
             }
         }
 
         async function showTokenDetail(address) {
-            document.getElementById('modal-title').textContent = 'Traders du Token: ' + address.slice(0,16) + '...';
-            document.getElementById('modal-body').innerHTML = '<div class="loading">Chargement des traders et analyse de manipulation...</div>';
-            document.getElementById('modal').classList.add('active');
+            document.getElementById('modal-title').textContent = 'Token: ' + address.slice(0,20) + '...';
+            document.getElementById('modal-body').innerHTML = '<div class="empty-state">Chargement...</div>';
+            document.getElementById('modal-overlay').classList.add('active');
 
             try {
-                // Charger les données en parallèle
                 const [tradersRes, manipRes] = await Promise.all([
                     fetch('/api/token/' + address),
                     fetch('/api/manipulation/' + address)
                 ]);
-
                 const data = await tradersRes.json();
-                const manipData = await manipRes.json();
+                const manip = await manipRes.json();
 
-                // Afficher le score de manipulation
                 let manipHtml = '';
-                if (manipData && !manipData.error) {
-                    const riskClass = manipData.risk_level.toLowerCase();
-                    const riskColors = {
-                        'safe': '#00ff88',
-                        'low': '#88ff88',
-                        'medium': '#ffd700',
-                        'high': '#ff8844',
-                        'critical': '#ff4444'
-                    };
-                    const riskColor = riskColors[riskClass] || '#888';
-
+                if (!manip.error) {
+                    const levelColors = {'SAFE':'var(--success)','LOW':'#22c55e','MEDIUM':'var(--warning)','HIGH':'#f97316','CRITICAL':'var(--danger)'};
                     manipHtml = `
                         <div class="risk-meter">
-                            <div>
-                                <strong style="color:${riskColor}">RISK: ${manipData.risk_level}</strong>
-                                <div style="font-size:0.9em;color:#888">Score: ${manipData.total_score}/100</div>
+                            <div class="risk-score">
+                                <div class="number" style="color:${levelColors[manip.risk_level]}">${manip.total_score}</div>
+                                <div class="label">${manip.risk_level}</div>
                             </div>
-                            <div class="risk-bar">
-                                <div class="risk-fill ${riskClass}" style="width:${manipData.total_score}%"></div>
-                            </div>
-                        </div>
-                        <div class="manipulation-details">
-                            <div class="manipulation-item">
-                                <div class="value" style="color:${manipData.timing_cluster_score > 50 ? '#ff4444' : '#00ff88'}">${manipData.timing_cluster_score}%</div>
-                                <div class="label">Timing Clusters</div>
-                            </div>
-                            <div class="manipulation-item">
-                                <div class="value" style="color:${manipData.bundle_score > 50 ? '#ff4444' : '#00ff88'}">${manipData.bundle_score}%</div>
-                                <div class="label">Bundles</div>
-                            </div>
-                            <div class="manipulation-item">
-                                <div class="value" style="color:${manipData.uniform_amount_score > 50 ? '#ff4444' : '#00ff88'}">${manipData.uniform_amount_score}%</div>
-                                <div class="label">Uniform Amounts</div>
-                            </div>
-                            <div class="manipulation-item">
-                                <div class="value">${manipData.gini_coefficient.toFixed(3)}</div>
-                                <div class="label">Gini Coef</div>
-                            </div>
-                            <div class="manipulation-item">
-                                <div class="value">${manipData.bundles_detected}</div>
-                                <div class="label">Bundles Found</div>
-                            </div>
-                            <div class="manipulation-item">
-                                <div class="value">${manipData.suspicious_wallets_count}</div>
-                                <div class="label">Suspect Wallets</div>
+                            <div class="risk-bar-container">
+                                <div class="risk-bar"><div class="risk-bar-fill ${manip.risk_level.toLowerCase()}" style="width:${manip.total_score}%"></div></div>
                             </div>
                         </div>
                     `;
-                } else {
-                    manipHtml = '<div style="color:#888;padding:10px">Analyse de manipulation non disponible</div>';
                 }
 
-                let html = `
+                document.getElementById('modal-body').innerHTML = `
                     ${manipHtml}
-                    <p style="margin:15px 0">
-                        <button class="btn" onclick="copyAddress('${address}')">Copier Adresse Token</button>
-                        <button class="btn btn-secondary" onclick="analyzeManipulation('${address}')">Re-analyser Manipulation</button>
-                    </p>
+                    <div style="margin-bottom:20px">
+                        <button class="btn btn-secondary btn-sm" onclick="copyAddress('${address}')">Copier Adresse</button>
+                    </div>
                     <table>
-                        <thead>
-                            <tr>
-                                <th>#</th>
-                                <th>Trader</th>
-                                <th>Depense (SOL)</th>
-                                <th>Recu (SOL)</th>
-                                <th>PnL Total</th>
-                                <th>Status</th>
-                            </tr>
-                        </thead>
-                        <tbody>`;
-
-                data.traders.forEach((t, i) => {
-                    const totalPnl = (t.pnl_sol || 0) + (t.unrealized_pnl_sol || 0);
-                    const status = t.is_holding ? '<span class="badge badge-hold">HOLD</span>' : '<span class="badge badge-sold">SOLD</span>';
-                    const early = t.is_early ? '<span class="badge badge-early">EARLY</span>' : '';
-                    html += `<tr>
-                        <td>${i + 1}</td>
-                        <td>
-                            <span class="address" onclick="showTraderDetail('${t.address}')">${t.address.slice(0,16)}...</span>
-                            ${early}
-                            <button class="copy-btn" onclick="copyAddress('${t.address}')">Copy</button>
-                        </td>
-                        <td>${(t.spent_sol || 0).toFixed(4)}</td>
-                        <td>${(t.received_sol || 0).toFixed(4)}</td>
-                        <td class="${totalPnl >= 0 ? 'positive' : 'negative'}">${totalPnl.toFixed(4)} SOL</td>
-                        <td>${status}</td>
-                    </tr>`;
-                });
-
-                html += '</tbody></table>';
-                document.getElementById('modal-body').innerHTML = html;
+                        <thead><tr><th>#</th><th>Trader</th><th>Dépensé</th><th>Reçu</th><th>PnL</th><th>Status</th></tr></thead>
+                        <tbody>
+                            ${data.traders.map((t,i) => `<tr>
+                                <td>${i+1}</td>
+                                <td><span class="address" onclick="showTraderDetail('${t.address}')">${t.address.slice(0,16)}...</span> ${t.is_early?'<span class="badge badge-warning">EARLY</span>':''}</td>
+                                <td>${(t.spent_sol||0).toFixed(4)}</td>
+                                <td>${(t.received_sol||0).toFixed(4)}</td>
+                                <td><span class="badge ${((t.pnl_sol||0)+(t.unrealized_pnl_sol||0))>=0?'badge-success':'badge-danger'}">${((t.pnl_sol||0)+(t.unrealized_pnl_sol||0)).toFixed(4)}</span></td>
+                                <td><span class="badge ${t.is_holding?'badge-success':'badge-info'}">${t.is_holding?'HOLD':'SOLD'}</span></td>
+                            </tr>`).join('')}
+                        </tbody>
+                    </table>
+                `;
             } catch (e) {
-                document.getElementById('modal-body').innerHTML = '<div class="loading">Erreur de chargement</div>';
+                document.getElementById('modal-body').innerHTML = '<div class="empty-state">Erreur de chargement</div>';
             }
         }
 
-        function closeModal() {
-            document.getElementById('modal').classList.remove('active');
+        function closeModal(event) {
+            if (!event || event.target === document.getElementById('modal-overlay')) {
+                document.getElementById('modal-overlay').classList.remove('active');
+            }
         }
 
-        async function addToWatchlist(address) {
+        // Watchlist
+        async function addToWatchlist() {
+            const address = document.getElementById('watchlist-add-address').value.trim();
+            const label = document.getElementById('watchlist-add-label').value.trim();
+            if (!address) { alert('Entrez une adresse'); return; }
+
+            try {
+                await fetch('/api/watchlist/add', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({address, label})
+                });
+                document.getElementById('watchlist-add-address').value = '';
+                document.getElementById('watchlist-add-label').value = '';
+                loadWatchlist();
+            } catch (e) {
+                alert('Erreur');
+            }
+        }
+
+        async function quickAddToWatchlist(address) {
             const label = prompt('Label (optionnel):', '');
             try {
                 await fetch('/api/watchlist/add', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ address, label: label || '' })
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({address, label: label || ''})
                 });
-                alert('Ajoute a la watchlist!');
-                loadData();
+                loadWatchlist();
+                alert('Ajouté à la watchlist!');
             } catch (e) {
                 alert('Erreur');
             }
@@ -1179,150 +2191,105 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             try {
                 await fetch('/api/watchlist/remove', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ address })
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({address})
                 });
-                loadData();
-                closeModal();
+                loadWatchlist();
             } catch (e) {
                 alert('Erreur');
             }
         }
 
+        // Realtime
+        async function startRealtimeMonitor() {
+            try {
+                await fetch('/api/realtime/start', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({mode: 'polling'})
+                });
+                loadRealtimeStatus();
+            } catch (e) {}
+        }
+
+        async function stopRealtimeMonitor() {
+            try {
+                await fetch('/api/realtime/stop', {method: 'POST'});
+                loadRealtimeStatus();
+            } catch (e) {}
+        }
+
+        // Console
+        function toggleConsole() {
+            const console = document.getElementById('console');
+            const toggle = document.getElementById('console-toggle');
+            consoleExpanded = !consoleExpanded;
+            if (consoleExpanded) {
+                console.classList.remove('collapsed');
+                console.classList.add('expanded');
+                toggle.textContent = '▼';
+            } else {
+                console.classList.remove('expanded');
+                console.classList.add('collapsed');
+                toggle.textContent = '▲';
+            }
+        }
+
+        function updateConsole(logs, status) {
+            const body = document.getElementById('console-body');
+            const dot = document.getElementById('console-status-dot');
+            const text = document.getElementById('console-status-text');
+
+            if (status.running) {
+                dot.classList.add('pulse');
+                dot.style.background = 'var(--warning)';
+                text.textContent = '- Analyse en cours...';
+            } else if (status.error) {
+                dot.classList.remove('pulse');
+                dot.style.background = 'var(--danger)';
+                text.textContent = '- Erreur';
+            } else if (status.completed) {
+                dot.classList.remove('pulse');
+                dot.style.background = 'var(--success)';
+                text.textContent = '- Terminé';
+            } else {
+                dot.classList.remove('pulse');
+                dot.style.background = 'var(--text-muted)';
+                text.textContent = '';
+            }
+
+            body.innerHTML = logs.map(line => {
+                let cls = 'log-line';
+                if (line.includes('✓') || line.includes('✅') || line.includes('[OK]')) cls += ' success';
+                else if (line.includes('❌') || line.includes('[ERROR]') || line.includes('Erreur')) cls += ' error';
+                else if (line.includes('⚠') || line.includes('WARNING')) cls += ' warning';
+                return `<div class="${cls}">${escapeHtml(line)}</div>`;
+            }).join('');
+            body.scrollTop = body.scrollHeight;
+        }
+
+        function clearConsole() {
+            document.getElementById('console-body').innerHTML = '<div class="log-line">Console effacée.</div>';
+        }
+
+        // Utils
         function copyAddress(address) {
             navigator.clipboard.writeText(address);
-            const btn = event.target;
-            const original = btn.textContent;
-            btn.textContent = 'OK!';
-            setTimeout(() => btn.textContent = original, 1000);
+            alert('Adresse copiée!');
         }
 
         function exportCSV(table) {
             window.open('/api/export/' + table, '_blank');
         }
 
-        async function analyzeManipulation(tokenAddress) {
-            const btn = event.target;
-            btn.disabled = true;
-            btn.textContent = 'Analyse...';
-
-            try {
-                const res = await fetch('/api/manipulation/' + tokenAddress);
-                const data = await res.json();
-
-                if (data && !data.error) {
-                    alert('Score de manipulation: ' + data.total_score + '/100 (' + data.risk_level + ')');
-                    // Recharger le modal
-                    showTokenDetail(tokenAddress);
-                } else {
-                    alert('Erreur: ' + (data.error || 'Analyse impossible'));
-                }
-            } catch (e) {
-                alert('Erreur: ' + e.message);
-            } finally {
-                btn.disabled = false;
-                btn.textContent = 'Re-analyser Manipulation';
+        function exportData() {
+            const choice = prompt('Exporter quoi? (traders / tokens / all)', 'traders');
+            if (choice === 'all') {
+                exportCSV('traders');
+                setTimeout(() => exportCSV('tokens'), 500);
+            } else if (choice) {
+                exportCSV(choice);
             }
-        }
-
-        function toggleAutoRefresh() {
-            autoRefreshEnabled = !autoRefreshEnabled;
-            const btn = document.getElementById('auto-refresh-btn');
-            const indicator = document.getElementById('refresh-indicator');
-
-            if (autoRefreshEnabled) {
-                const interval = parseInt(document.getElementById('refresh-interval').value) * 1000;
-                autoRefreshInterval = setInterval(() => {
-                    loadStats();
-                    loadData();
-                }, interval);
-                btn.textContent = 'Desactiver';
-                btn.classList.remove('btn-secondary');
-                btn.classList.add('btn-success');
-                indicator.style.display = 'inline-block';
-            } else {
-                clearInterval(autoRefreshInterval);
-                btn.textContent = 'Activer';
-                btn.classList.remove('btn-success');
-                btn.classList.add('btn-secondary');
-                indicator.style.display = 'none';
-            }
-        }
-
-        // Close modal on escape
-        document.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape') closeModal();
-        });
-
-        // Debug console functions
-        let debugLogs = [];
-        let debugExpanded = false;
-
-        function toggleDebugConsole() {
-            const console = document.getElementById('debug-console');
-            const icon = document.getElementById('debug-toggle-icon');
-            debugExpanded = !debugExpanded;
-            if (debugExpanded) {
-                console.classList.remove('collapsed');
-                console.classList.add('expanded');
-                icon.textContent = '▼';
-                scrollDebugToBottom();
-            } else {
-                console.classList.remove('expanded');
-                console.classList.add('collapsed');
-                icon.textContent = '▲';
-            }
-        }
-
-        function updateDebugConsole(logs, status) {
-            const body = document.getElementById('debug-body');
-            const indicator = document.getElementById('debug-status-indicator');
-            const statusText = document.getElementById('debug-status-text');
-
-            // Update status indicator
-            indicator.className = 'debug-status';
-            if (status.running) {
-                indicator.classList.add('running');
-                statusText.textContent = '- Analyse en cours...';
-            } else if (status.error) {
-                indicator.classList.add('error');
-                statusText.textContent = '- Erreur';
-            } else if (status.completed) {
-                indicator.classList.add('success');
-                statusText.textContent = '- Termine';
-            } else {
-                statusText.textContent = '';
-            }
-
-            // Only update if logs changed
-            if (JSON.stringify(logs) !== JSON.stringify(debugLogs)) {
-                debugLogs = logs;
-                body.innerHTML = logs.map(line => {
-                    let lineClass = 'debug-line';
-                    if (line.startsWith('[START]')) lineClass += ' start';
-                    else if (line.startsWith('[OK]') || line.includes('✓') || line.includes('✅')) lineClass += ' info';
-                    else if (line.startsWith('[ERROR]') || line.includes('❌') || line.includes('Erreur')) lineClass += ' error';
-                    else if (line.includes('⚠') || line.includes('WARNING')) lineClass += ' warn';
-                    return '<div class="' + lineClass + '">' + escapeHtml(line) + '</div>';
-                }).join('');
-                scrollDebugToBottom();
-            }
-        }
-
-        function scrollDebugToBottom() {
-            const body = document.getElementById('debug-body');
-            body.scrollTop = body.scrollHeight;
-        }
-
-        function clearDebugLogs() {
-            debugLogs = [];
-            document.getElementById('debug-body').innerHTML = '<div class="debug-line">Console effacee.</div>';
-        }
-
-        function copyDebugLogs() {
-            const text = debugLogs.join('\\n');
-            navigator.clipboard.writeText(text);
-            alert('Logs copies dans le presse-papier!');
         }
 
         function escapeHtml(text) {
@@ -1331,115 +2298,19 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             return div.innerHTML;
         }
 
-        // Analyse functions
-        let analysisCheckInterval = null;
-
-        async function startAnalysis() {
-            const tokenInput = document.getElementById('token-input');
-            const token = tokenInput.value.trim();
-
-            if (!token) {
-                alert('Veuillez entrer une adresse de token');
-                return;
-            }
-
-            // Valider le format (adresse Solana = 32-44 caractères)
-            if (token.length < 32 || token.length > 50) {
-                alert('Adresse de token invalide');
-                return;
-            }
-
-            const btn = document.getElementById('analyze-btn');
-            const statusDiv = document.getElementById('analyze-status');
-            const statusText = document.getElementById('status-text');
-
-            btn.disabled = true;
-            btn.textContent = 'Analyse en cours...';
-            statusDiv.style.display = 'block';
-            statusText.innerHTML = '<span class="status-running">Demarrage...</span><div class="progress-bar"><div class="progress-bar-fill"></div></div>';
-
-            try {
-                const res = await fetch('/api/analyze', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ token })
-                });
-                const data = await res.json();
-
-                if (data.success) {
-                    // Commencer à vérifier le status
-                    analysisCheckInterval = setInterval(checkAnalysisStatus, 1000);
-                } else {
-                    statusText.innerHTML = '<span class="status-error">' + data.message + '</span>';
-                    btn.disabled = false;
-                    btn.textContent = 'Analyser';
-                }
-            } catch (e) {
-                statusText.innerHTML = '<span class="status-error">Erreur de connexion</span>';
-                btn.disabled = false;
-                btn.textContent = 'Analyser';
-            }
-        }
-
-        async function checkAnalysisStatus() {
-            try {
-                const res = await fetch('/api/analyze/status');
-                const status = await res.json();
-
-                const statusText = document.getElementById('status-text');
-                const btn = document.getElementById('analyze-btn');
-
-                // Update debug console
-                updateDebugConsole(status.logs || [], status);
-
-                // Auto-expand debug console when analysis starts
-                if (status.running && !debugExpanded) {
-                    toggleDebugConsole();
-                }
-
-                if (status.running) {
-                    // Afficher le progress
-                    let progress = status.progress || 'En cours...';
-                    // Tronquer si trop long
-                    if (progress.length > 60) progress = progress.slice(0, 60) + '...';
-                    statusText.innerHTML = '<span class="status-running">' + progress + '</span><div class="progress-bar"><div class="progress-bar-fill"></div></div>';
-                } else {
-                    // Analyse terminée
-                    clearInterval(analysisCheckInterval);
-                    btn.disabled = false;
-                    btn.textContent = 'Analyser';
-
-                    if (status.error) {
-                        statusText.innerHTML = '<span class="status-error">Erreur: ' + status.error + '</span>';
-                    } else if (status.completed) {
-                        statusText.innerHTML = '<span class="status-success">Analyse terminee! Rechargement...</span>';
-                        // Recharger les données
-                        setTimeout(() => {
-                            loadStats();
-                            loadData();
-                            document.getElementById('token-input').value = '';
-                            setTimeout(() => {
-                                document.getElementById('analyze-status').style.display = 'none';
-                            }, 3000);
-                        }, 1000);
-                    }
-                }
-            } catch (e) {
-                console.error('Error checking status:', e);
-            }
-        }
-
-        // Enter key pour lancer l'analyse
-        document.addEventListener('DOMContentLoaded', () => {
-            document.getElementById('token-input').addEventListener('keypress', (e) => {
-                if (e.key === 'Enter') startAnalysis();
-            });
+        // Keyboard shortcuts
+        document.addEventListener('keydown', e => {
+            if (e.key === 'Escape') closeModal();
+            if (e.key === '`') toggleConsole();
         });
 
         // Init
-        document.getElementById('refresh-indicator').style.display = 'none';
         loadStats();
-        loadData();
+        loadWatchlist();
+        showPage('dashboard');
+
+        // Auto-refresh stats every 30s
+        setInterval(loadStats, 30000);
     </script>
 </body>
 </html>'''
@@ -1451,16 +2322,16 @@ class DashboardHandler(SimpleHTTPRequestHandler):
 
 
 def run_dashboard(port: int = 8080):
-    """Lance le serveur dashboard."""
     server = HTTPServer(('localhost', port), DashboardHandler)
     print(f"\n{'='*60}")
-    print(f"Dashboard v2.0 demarre sur http://localhost:{port}")
+    print(f"Solscan Analyzer Pro v4.0")
+    print(f"Dashboard: http://localhost:{port}")
     print(f"{'='*60}")
-    print("Appuyez sur Ctrl+C pour arreter\n")
+    print("Ctrl+C pour arrêter\n")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nDashboard arrete.")
+        print("\nDashboard arrêté.")
         server.shutdown()
 
 
