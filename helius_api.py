@@ -14,6 +14,13 @@ from typing import Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import wraps
 
+# Import cache (optionnel)
+try:
+    from cache import CacheManager, get_cache
+    CACHE_AVAILABLE = True
+except ImportError:
+    CACHE_AVAILABLE = False
+
 
 def retry_with_backoff(max_retries: int = 3, base_delay: float = 1.0):
     """Decorator pour retry avec exponential backoff."""
@@ -58,18 +65,26 @@ class HeliusAPI:
     # Wrapped SOL mint
     WSOL_MINT = "So11111111111111111111111111111111111111112"
 
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str, cache: 'CacheManager' = None):
         self.api_key = api_key
         self.base_url = f"https://mainnet.helius-rpc.com/?api-key={api_key}"
         self.api_url = f"https://api.helius.xyz/v0"
         self.session = requests.Session()
         self.session.headers.update({
             'Content-Type': 'application/json',
-            'User-Agent': 'SolscanAnalyzer/2.0'
+            'User-Agent': 'SolscanAnalyzer/3.0'
         })
         # Rate limiting adaptatif
         self.last_request_time = 0
         self.min_delay = 0.1  # 100ms minimum entre requêtes
+
+        # Cache (optionnel)
+        if cache:
+            self.cache = cache
+        elif CACHE_AVAILABLE:
+            self.cache = get_cache()
+        else:
+            self.cache = None
 
     def _rate_limit(self):
         """Applique le rate limiting."""
@@ -111,7 +126,15 @@ class HeliusAPI:
 
     @retry_with_backoff(max_retries=3, base_delay=1.0)
     def get_token_price(self, token_address: str) -> Optional[dict]:
-        """Récupère le prix actuel d'un token via Jupiter Price API."""
+        """Récupère le prix actuel d'un token via Jupiter Price API (avec cache 30s)."""
+        cache_key = f"token_price:{token_address}"
+
+        # Vérifier le cache
+        if self.cache:
+            cached = self.cache.get(cache_key)
+            if cached is not None:
+                return cached
+
         self._rate_limit()
         try:
             url = f"https://price.jup.ag/v6/price?ids={token_address}"
@@ -120,22 +143,40 @@ class HeliusAPI:
             data = response.json()
             if data.get("data", {}).get(token_address):
                 price_data = data["data"][token_address]
-                return {
+                result = {
                     "price_usd": price_data.get("price", 0),
                     "price_sol": price_data.get("price", 0) / self.get_sol_price(),
                 }
+                # Mettre en cache (30 secondes)
+                if self.cache:
+                    self.cache.set(cache_key, result, ttl=30)
+                return result
         except Exception as e:
             print(f"   ⚠️  Prix non disponible: {e}")
         return None
 
     def get_sol_price(self) -> float:
-        """Récupère le prix du SOL en USD."""
+        """Récupère le prix du SOL en USD (avec cache 60s)."""
+        cache_key = "sol_price"
+
+        # Vérifier le cache
+        if self.cache:
+            cached = self.cache.get(cache_key)
+            if cached is not None:
+                return cached
+
         try:
             url = "https://price.jup.ag/v6/price?ids=So11111111111111111111111111111111111111112"
             response = self.session.get(url, timeout=10)
             response.raise_for_status()
             data = response.json()
-            return data.get("data", {}).get(self.WSOL_MINT, {}).get("price", 200)
+            price = data.get("data", {}).get(self.WSOL_MINT, {}).get("price", 200)
+
+            # Mettre en cache (60 secondes)
+            if self.cache:
+                self.cache.set(cache_key, price, ttl=60)
+
+            return price
         except:
             return 200  # Fallback
 
@@ -185,17 +226,45 @@ class HeliusAPI:
 
     @retry_with_backoff(max_retries=3, base_delay=2.0)
     def parse_transactions(self, signatures: list[str]) -> list[dict]:
-        """Parse les transactions avec l'API Helius Enhanced Transactions."""
+        """Parse les transactions avec l'API Helius Enhanced Transactions (avec cache)."""
         if not signatures:
             return []
 
-        self._rate_limit()
-        url = f"{self.api_url}/transactions?api-key={self.api_key}"
-        response = self.session.post(url, json={
-            "transactions": signatures[:100]  # Max 100 par requête
-        }, timeout=60)
-        response.raise_for_status()
-        return response.json()
+        results = []
+        uncached_sigs = []
+
+        # Vérifier le cache pour chaque signature
+        if self.cache:
+            for sig in signatures[:100]:
+                cache_key = f"parsed_tx:{sig}"
+                cached = self.cache.get(cache_key)
+                if cached is not None:
+                    results.append(cached)
+                else:
+                    uncached_sigs.append(sig)
+        else:
+            uncached_sigs = signatures[:100]
+
+        # Fetch les signatures non-cachées
+        if uncached_sigs:
+            self._rate_limit()
+            url = f"{self.api_url}/transactions?api-key={self.api_key}"
+            response = self.session.post(url, json={
+                "transactions": uncached_sigs
+            }, timeout=60)
+            response.raise_for_status()
+            new_results = response.json()
+
+            # Cacher chaque transaction (permanent - les tx sont immutables)
+            if self.cache:
+                for tx in new_results:
+                    sig = tx.get("signature")
+                    if sig:
+                        self.cache.set(f"parsed_tx:{sig}", tx, ttl=0)  # Permanent
+
+            results.extend(new_results)
+
+        return results
 
     def parse_transactions_parallel(self, signatures: list[str], max_workers: int = 3) -> list[dict]:
         """Parse les transactions en parallèle."""
@@ -340,7 +409,7 @@ def test_api(api_key: str, token_address: str):
     api = HeliusAPI(api_key)
 
     print("=" * 60)
-    print("TEST API HELIUS v2.0")
+    print("TEST API HELIUS v3.0 (avec cache)")
     print("=" * 60)
 
     # Test metadata
@@ -366,6 +435,14 @@ def test_api(api_key: str, token_address: str):
         pools = api.detect_pools_in_transactions(parsed, token_address)
         for pool in list(pools)[:3]:
             print(f"   - {pool[:20]}...")
+
+    # Stats cache
+    if api.cache:
+        print("\n📊 Statistiques cache...")
+        stats = api.cache.stats()
+        print(f"   Hits: {stats['hits']}")
+        print(f"   Misses: {stats['misses']}")
+        print(f"   Hit rate: {stats['hit_rate']}")
 
 
 if __name__ == "__main__":

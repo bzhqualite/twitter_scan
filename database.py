@@ -146,6 +146,13 @@ class Database:
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_stats_early ON trader_token_stats(is_early_buyer)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_alerts_trader ON alerts(trader_address)')
 
+        # Nouveaux index pour optimisation v3.0
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_tokens_last_analyzed ON tokens(last_analyzed DESC)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_watchlist_added ON watchlist(added_at DESC)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_alerts_sent_created ON alerts(sent, created_at DESC)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_stats_token_pnl ON trader_token_stats(token_address, realized_pnl_sol DESC)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_trader_total_pnl ON traders(total_pnl_sol DESC, total_unrealized_pnl_sol DESC)')
+
         # Migration: ajouter les nouvelles colonnes si elles n'existent pas
         try:
             cursor.execute('ALTER TABLE tokens ADD COLUMN current_price_sol REAL DEFAULT 0')
@@ -242,42 +249,38 @@ class Database:
               1 if is_early_buyer else 0, 1 if is_holding else 0, first_buy_time,
               buy_count, sell_count))
 
-        # Mettre à jour les stats globales du trader
+        # Calculer les agrégats une seule fois (optimisé v3.0)
+        cursor.execute('''
+            SELECT
+                COUNT(DISTINCT token_address) as total_tokens,
+                SUM(CASE WHEN realized_pnl_sol > 0 THEN 1 ELSE 0 END) as profitable_trades,
+                COALESCE(SUM(realized_pnl_sol), 0) as total_pnl,
+                COALESCE(SUM(unrealized_pnl_sol), 0) as total_unrealized,
+                CAST(SUM(CASE WHEN realized_pnl_sol > 0 THEN 1 ELSE 0 END) AS REAL) /
+                    NULLIF(COUNT(*), 0) * 100 as win_rate,
+                AVG(CASE WHEN realized_pnl_percent != 0 THEN realized_pnl_percent ELSE NULL END) as avg_roi
+            FROM trader_token_stats
+            WHERE trader_address = ?
+        ''', (trader_address,))
+
+        agg = cursor.fetchone()
+
+        # Mettre à jour les stats globales du trader avec les valeurs pré-calculées
         cursor.execute('''
             INSERT INTO traders (address, total_tokens_analyzed, total_profitable_trades,
-                                total_pnl_sol, total_unrealized_pnl_sol, first_seen, last_seen)
-            VALUES (?, 1, ?, ?, ?, ?, ?)
+                                total_pnl_sol, total_unrealized_pnl_sol, win_rate, avg_roi_percent,
+                                first_seen, last_seen)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(address) DO UPDATE SET
-                total_tokens_analyzed = (
-                    SELECT COUNT(DISTINCT token_address) FROM trader_token_stats
-                    WHERE trader_address = ?
-                ),
-                total_profitable_trades = (
-                    SELECT COUNT(*) FROM trader_token_stats
-                    WHERE trader_address = ? AND realized_pnl_sol > 0
-                ),
-                total_pnl_sol = (
-                    SELECT SUM(realized_pnl_sol) FROM trader_token_stats
-                    WHERE trader_address = ?
-                ),
-                total_unrealized_pnl_sol = (
-                    SELECT SUM(unrealized_pnl_sol) FROM trader_token_stats
-                    WHERE trader_address = ?
-                ),
-                win_rate = (
-                    SELECT CAST(SUM(CASE WHEN realized_pnl_sol > 0 THEN 1 ELSE 0 END) AS REAL) /
-                           NULLIF(COUNT(*), 0) * 100
-                    FROM trader_token_stats WHERE trader_address = ?
-                ),
-                avg_roi_percent = (
-                    SELECT AVG(realized_pnl_percent) FROM trader_token_stats
-                    WHERE trader_address = ? AND realized_pnl_percent != 0
-                ),
+                total_tokens_analyzed = ?,
+                total_profitable_trades = ?,
+                total_pnl_sol = ?,
+                total_unrealized_pnl_sol = ?,
+                win_rate = ?,
+                avg_roi_percent = ?,
                 last_seen = ?
-        ''', (trader_address, 1 if realized_pnl_sol > 0 else 0, realized_pnl_sol,
-              unrealized_pnl_sol, now, now,
-              trader_address, trader_address, trader_address, trader_address,
-              trader_address, trader_address, now))
+        ''', (trader_address, agg[0], agg[1], agg[2], agg[3], agg[4] or 0, agg[5] or 0, now, now,
+              agg[0], agg[1], agg[2], agg[3], agg[4] or 0, agg[5] or 0, now))
 
         conn.commit()
         conn.close()
@@ -504,38 +507,34 @@ class Database:
         return results
 
     def get_stats(self) -> dict:
-        """Récupère des statistiques globales."""
+        """Récupère des statistiques globales (optimisé: 1 requête au lieu de 8)."""
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
 
-        stats = {}
+        # Requête unique combinant toutes les statistiques
+        cursor.execute('''
+            SELECT
+                (SELECT COUNT(*) FROM tokens) as total_tokens,
+                (SELECT COUNT(*) FROM traders) as total_traders,
+                (SELECT COUNT(*) FROM traders WHERE total_tokens_analyzed >= 2) as recurring_traders,
+                (SELECT COALESCE(SUM(total_pnl_sol), 0) FROM traders WHERE total_pnl_sol > 0) as total_profit,
+                (SELECT COALESCE(SUM(total_unrealized_pnl_sol), 0) FROM traders WHERE total_unrealized_pnl_sol > 0) as unrealized_profit,
+                (SELECT COALESCE(AVG(win_rate), 0) FROM traders WHERE total_tokens_analyzed >= 2) as avg_winrate,
+                (SELECT COUNT(*) FROM trader_token_stats WHERE is_early_buyer = 1) as early_buyers
+        ''')
 
-        cursor.execute('SELECT COUNT(*) FROM tokens')
-        stats['total_tokens'] = cursor.fetchone()[0]
-
-        cursor.execute('SELECT COUNT(*) FROM traders')
-        stats['total_traders'] = cursor.fetchone()[0]
-
-        cursor.execute('SELECT COUNT(*) FROM traders WHERE total_tokens_analyzed >= 2')
-        stats['recurring_traders'] = cursor.fetchone()[0]
-
-        cursor.execute('SELECT SUM(total_pnl_sol) FROM traders WHERE total_pnl_sol > 0')
-        result = cursor.fetchone()[0]
-        stats['total_profit_sol'] = result or 0
-
-        cursor.execute('SELECT SUM(total_unrealized_pnl_sol) FROM traders WHERE total_unrealized_pnl_sol > 0')
-        result = cursor.fetchone()[0]
-        stats['total_unrealized_profit_sol'] = result or 0
-
-        cursor.execute('SELECT AVG(win_rate) FROM traders WHERE total_tokens_analyzed >= 2')
-        result = cursor.fetchone()[0]
-        stats['avg_win_rate'] = result or 0
-
-        cursor.execute('SELECT COUNT(*) FROM trader_token_stats WHERE is_early_buyer = 1')
-        stats['total_early_buyers'] = cursor.fetchone()[0]
-
+        row = cursor.fetchone()
         conn.close()
-        return stats
+
+        return {
+            'total_tokens': row[0],
+            'total_traders': row[1],
+            'recurring_traders': row[2],
+            'total_profit_sol': row[3],
+            'total_unrealized_profit_sol': row[4],
+            'avg_win_rate': row[5],
+            'total_early_buyers': row[6]
+        }
 
     # Watchlist methods
     def add_to_watchlist(self, address: str, label: str = "") -> bool:

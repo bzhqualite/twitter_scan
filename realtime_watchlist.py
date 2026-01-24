@@ -11,7 +11,8 @@ Inspiré de: https://github.com/insionCEO/solana-sniper-copy-mev-trading-bot
 import asyncio
 import json
 import time
-import requests
+import aiohttp
+import requests  # Pour PollingWatchlist (sync)
 from datetime import datetime
 from typing import Callable, Optional
 from dataclasses import dataclass
@@ -92,6 +93,9 @@ class RealtimeWatchlist:
         self.processed_signatures = set()
         self.max_cache_size = 10000
 
+        # Session HTTP async
+        self.http_session: Optional[aiohttp.ClientSession] = None
+
     def load_watchlist(self):
         """Charge la watchlist depuis la DB."""
         watchlist = self.db.get_watchlist()
@@ -129,35 +133,46 @@ class RealtimeWatchlist:
         print(f"WebSocket: Helius Enhanced API")
         print(f"Press Ctrl+C to stop\n")
 
-        while self.running:
-            try:
-                # Utiliser websockets standard avec l'API Helius
-                import websockets
+        # Créer la session HTTP async
+        self.http_session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=10),
+            headers={'Content-Type': 'application/json'}
+        )
 
-                async with websockets.connect(
-                    self.ws_url,
-                    ping_interval=30,
-                    ping_timeout=10,
-                    close_timeout=10
-                ) as ws:
-                    self.ws = ws
-                    print(f"[{self._now()}] Connected to Helius WebSocket")
+        try:
+            while self.running:
+                try:
+                    # Utiliser websockets standard avec l'API Helius
+                    import websockets
 
-                    # S'abonner à chaque wallet
-                    await self._subscribe_all_wallets(ws)
+                    async with websockets.connect(
+                        self.ws_url,
+                        ping_interval=30,
+                        ping_timeout=10,
+                        close_timeout=10
+                    ) as ws:
+                        self.ws = ws
+                        print(f"[{self._now()}] Connected to Helius WebSocket")
 
-                    # Écouter les messages
-                    async for message in ws:
-                        try:
-                            await self._handle_message(message)
-                        except Exception as e:
-                            print(f"[{self._now()}] Error handling message: {e}")
+                        # S'abonner à chaque wallet
+                        await self._subscribe_all_wallets(ws)
 
-            except Exception as e:
-                print(f"[{self._now()}] WebSocket error: {e}")
-                if self.running:
-                    print(f"[{self._now()}] Reconnecting in 5s...")
-                    await asyncio.sleep(5)
+                        # Écouter les messages
+                        async for message in ws:
+                            try:
+                                await self._handle_message(message)
+                            except Exception as e:
+                                print(f"[{self._now()}] Error handling message: {e}")
+
+                except Exception as e:
+                    print(f"[{self._now()}] WebSocket error: {e}")
+                    if self.running:
+                        print(f"[{self._now()}] Reconnecting in 5s...")
+                        await asyncio.sleep(5)
+        finally:
+            # Fermer la session HTTP
+            if self.http_session:
+                await self.http_session.close()
 
     async def stop(self):
         """Arrête le monitoring."""
@@ -233,120 +248,124 @@ class RealtimeWatchlist:
                 await self._handle_trade(trade)
 
     async def _fetch_trade_details(self, signature: str) -> Optional[WalletTrade]:
-        """Récupère les détails d'une transaction de swap."""
+        """Récupère les détails d'une transaction de swap (async)."""
+        if not self.http_session:
+            return None
+
         try:
             url = f"https://api.helius.xyz/v0/transactions?api-key={self.api_key}"
-            response = requests.post(url, json={
+            async with self.http_session.post(url, json={
                 "transactions": [signature]
-            }, timeout=10)
+            }) as response:
+                if response.status != 200:
+                    return None
 
-            if response.status_code != 200:
-                return None
+                txs = await response.json()
+                if not txs:
+                    return None
 
-            txs = response.json()
-            if not txs:
-                return None
+                tx = txs[0]
+                tx_type = tx.get("type", "")
 
-            tx = txs[0]
-            tx_type = tx.get("type", "")
+                # Seulement les swaps
+                if tx_type not in ["SWAP", "SWAP_EXACT_IN", "SWAP_EXACT_OUT"]:
+                    return None
 
-            # Seulement les swaps
-            if tx_type not in ["SWAP", "SWAP_EXACT_IN", "SWAP_EXACT_OUT"]:
-                return None
+                fee_payer = tx.get("feePayer", "")
+                source = tx.get("source", "UNKNOWN")
+                timestamp = tx.get("timestamp", 0)
 
-            fee_payer = tx.get("feePayer", "")
-            source = tx.get("source", "UNKNOWN")
-            timestamp = tx.get("timestamp", 0)
+                # Trouver quel wallet de notre watchlist est impliqué
+                wallet_address = None
+                wallet_label = ""
 
-            # Trouver quel wallet de notre watchlist est impliqué
-            wallet_address = None
-            wallet_label = ""
-
-            for addr, label in self.watched_wallets.items():
-                if addr == fee_payer:
-                    wallet_address = addr
-                    wallet_label = label
-                    break
-
-                # Chercher aussi dans les transferts
-                for transfer in tx.get("tokenTransfers", []):
-                    if addr in [transfer.get("fromUserAccount"), transfer.get("toUserAccount")]:
+                for addr, label in self.watched_wallets.items():
+                    if addr == fee_payer:
                         wallet_address = addr
                         wallet_label = label
                         break
 
-            if not wallet_address:
-                return None
+                    # Chercher aussi dans les transferts
+                    for transfer in tx.get("tokenTransfers", []):
+                        if addr in [transfer.get("fromUserAccount"), transfer.get("toUserAccount")]:
+                            wallet_address = addr
+                            wallet_label = label
+                            break
 
-            # Analyser les transferts de tokens
-            token_transfers = tx.get("tokenTransfers", [])
+                if not wallet_address:
+                    return None
 
-            token_address = None
-            token_amount = 0
-            sol_amount = 0
-            is_buy = False
+                # Analyser les transferts de tokens
+                token_transfers = tx.get("tokenTransfers", [])
 
-            for transfer in token_transfers:
-                mint = transfer.get("mint", "")
-                from_addr = transfer.get("fromUserAccount", "")
-                to_addr = transfer.get("toUserAccount", "")
-                amount = float(transfer.get("tokenAmount", 0))
+                token_address = None
+                token_amount = 0
+                sol_amount = 0
+                is_buy = False
 
-                if mint == WSOL_MINT or mint.startswith("So1111111"):
-                    sol_amount += amount
-                else:
-                    token_address = mint
-                    token_amount = amount
+                for transfer in token_transfers:
+                    mint = transfer.get("mint", "")
+                    from_addr = transfer.get("fromUserAccount", "")
+                    to_addr = transfer.get("toUserAccount", "")
+                    amount = float(transfer.get("tokenAmount", 0))
 
-                    # Déterminer si c'est un achat ou une vente
-                    if to_addr == wallet_address:
-                        is_buy = True
-                    elif from_addr == wallet_address:
-                        is_buy = False
+                    if mint == WSOL_MINT or mint.startswith("So1111111"):
+                        sol_amount += amount
+                    else:
+                        token_address = mint
+                        token_amount = amount
 
-            if not token_address:
-                return None
+                        # Déterminer si c'est un achat ou une vente
+                        if to_addr == wallet_address:
+                            is_buy = True
+                        elif from_addr == wallet_address:
+                            is_buy = False
 
-            # Récupérer les infos du token
-            token_name, token_symbol = await self._get_token_info(token_address)
+                if not token_address:
+                    return None
 
-            return WalletTrade(
-                wallet_address=wallet_address,
-                wallet_label=wallet_label,
-                token_address=token_address,
-                token_name=token_name,
-                token_symbol=token_symbol,
-                is_buy=is_buy,
-                sol_amount=sol_amount,
-                token_amount=token_amount,
-                timestamp=datetime.fromtimestamp(timestamp) if timestamp else datetime.now(),
-                signature=signature,
-                source=source
-            )
+                # Récupérer les infos du token
+                token_name, token_symbol = await self._get_token_info(token_address)
+
+                return WalletTrade(
+                    wallet_address=wallet_address,
+                    wallet_label=wallet_label,
+                    token_address=token_address,
+                    token_name=token_name,
+                    token_symbol=token_symbol,
+                    is_buy=is_buy,
+                    sol_amount=sol_amount,
+                    token_amount=token_amount,
+                    timestamp=datetime.fromtimestamp(timestamp) if timestamp else datetime.now(),
+                    signature=signature,
+                    source=source
+                )
 
         except Exception as e:
             print(f"[{self._now()}] Error fetching trade details: {e}")
             return None
 
     async def _get_token_info(self, token_address: str) -> tuple[str, str]:
-        """Récupère les infos d'un token."""
+        """Récupère les infos d'un token (async)."""
+        if not self.http_session:
+            return "Unknown", "???"
+
         try:
             url = f"https://api.helius.xyz/v0/token-metadata?api-key={self.api_key}"
-            response = requests.post(url, json={
+            async with self.http_session.post(url, json={
                 "mintAccounts": [token_address]
-            }, timeout=10)
+            }) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    if data and len(data) > 0:
+                        meta = data[0]
+                        onchain = meta.get("onChainMetadata", {})
+                        onchain_data = onchain.get("metadata", {}).get("data", {}) if onchain else {}
+                        offchain = meta.get("offChainMetadata", {}).get("metadata", {}) or {}
 
-            if response.status_code == 200:
-                data = response.json()
-                if data and len(data) > 0:
-                    meta = data[0]
-                    onchain = meta.get("onChainMetadata", {})
-                    onchain_data = onchain.get("metadata", {}).get("data", {}) if onchain else {}
-                    offchain = meta.get("offChainMetadata", {}).get("metadata", {}) or {}
-
-                    name = onchain_data.get("name") or offchain.get("name", "Unknown")
-                    symbol = onchain_data.get("symbol") or offchain.get("symbol", "???")
-                    return name, symbol
+                        name = onchain_data.get("name") or offchain.get("name", "Unknown")
+                        symbol = onchain_data.get("symbol") or offchain.get("symbol", "???")
+                        return name, symbol
 
         except Exception:
             pass

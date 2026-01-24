@@ -16,7 +16,7 @@ from datetime import datetime
 from typing import Callable, Optional
 from dataclasses import dataclass
 import websockets
-import requests
+import aiohttp
 
 
 # Constantes pump.fun
@@ -91,6 +91,7 @@ class PumpFunListener:
         self.helius_api_key = helius_api_key
         self.running = False
         self.ws = None
+        self.http_session: Optional[aiohttp.ClientSession] = None
 
         # Callbacks
         self.on_new_token: Optional[Callable[[NewToken], None]] = None
@@ -107,41 +108,52 @@ class PumpFunListener:
         print(f"Listening for: {PUMP_FUN_PROGRAM}")
         print(f"Press Ctrl+C to stop\n")
 
-        while self.running:
-            try:
-                async with websockets.connect(
-                    self.ws_url,
-                    ping_interval=30,
-                    ping_timeout=10,
-                    close_timeout=10
-                ) as ws:
-                    self.ws = ws
-                    print(f"[{self._now()}] Connected to WebSocket")
+        # Créer la session HTTP async
+        self.http_session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=10),
+            headers={'Content-Type': 'application/json'}
+        )
 
-                    # S'abonner aux logs du programme pump.fun
-                    await self._subscribe_logs(ws)
+        try:
+            while self.running:
+                try:
+                    async with websockets.connect(
+                        self.ws_url,
+                        ping_interval=30,
+                        ping_timeout=10,
+                        close_timeout=10
+                    ) as ws:
+                        self.ws = ws
+                        print(f"[{self._now()}] Connected to WebSocket")
 
-                    # Écouter les messages
-                    async for message in ws:
-                        try:
-                            await self._handle_message(message)
-                        except Exception as e:
-                            print(f"[{self._now()}] Error handling message: {e}")
-                            if self.on_error:
-                                self.on_error(e)
+                        # S'abonner aux logs du programme pump.fun
+                        await self._subscribe_logs(ws)
 
-            except websockets.exceptions.ConnectionClosed as e:
-                print(f"[{self._now()}] Connection closed: {e}")
-                if self.running:
-                    print(f"[{self._now()}] Reconnecting in 5s...")
-                    await asyncio.sleep(5)
+                        # Écouter les messages
+                        async for message in ws:
+                            try:
+                                await self._handle_message(message)
+                            except Exception as e:
+                                print(f"[{self._now()}] Error handling message: {e}")
+                                if self.on_error:
+                                    self.on_error(e)
 
-            except Exception as e:
-                print(f"[{self._now()}] WebSocket error: {e}")
-                if self.on_error:
-                    self.on_error(e)
-                if self.running:
-                    await asyncio.sleep(5)
+                except websockets.exceptions.ConnectionClosed as e:
+                    print(f"[{self._now()}] Connection closed: {e}")
+                    if self.running:
+                        print(f"[{self._now()}] Reconnecting in 5s...")
+                        await asyncio.sleep(5)
+
+                except Exception as e:
+                    print(f"[{self._now()}] WebSocket error: {e}")
+                    if self.on_error:
+                        self.on_error(e)
+                    if self.running:
+                        await asyncio.sleep(5)
+        finally:
+            # Fermer la session HTTP
+            if self.http_session:
+                await self.http_session.close()
 
     async def stop(self):
         """Arrête l'écoute."""
@@ -206,59 +218,58 @@ class PumpFunListener:
                         self.on_trade(trade)
 
     async def _fetch_token_details(self, signature: str) -> Optional[NewToken]:
-        """Récupère les détails d'un nouveau token via l'API Helius."""
-        if not self.helius_api_key:
+        """Récupère les détails d'un nouveau token via l'API Helius (async)."""
+        if not self.helius_api_key or not self.http_session:
             return None
 
         try:
             url = f"https://api.helius.xyz/v0/transactions?api-key={self.helius_api_key}"
-            response = requests.post(url, json={
+            async with self.http_session.post(url, json={
                 "transactions": [signature]
-            }, timeout=10)
+            }) as response:
+                if response.status != 200:
+                    return None
 
-            if response.status_code != 200:
-                return None
+                txs = await response.json()
+                if not txs:
+                    return None
 
-            txs = response.json()
-            if not txs:
-                return None
+                tx = txs[0]
 
-            tx = txs[0]
+                # Extraire les infos du token
+                token_transfers = tx.get("tokenTransfers", [])
+                account_data = tx.get("accountData", [])
 
-            # Extraire les infos du token
-            token_transfers = tx.get("tokenTransfers", [])
-            account_data = tx.get("accountData", [])
+                mint = None
+                creator = tx.get("feePayer", "")
 
-            mint = None
-            creator = tx.get("feePayer", "")
-
-            for transfer in token_transfers:
-                mint_addr = transfer.get("mint", "")
-                if mint_addr and not mint_addr.startswith("So1111111"):
-                    mint = mint_addr
-                    break
-
-            if not mint:
-                # Chercher dans les comptes créés
-                for account in account_data:
-                    if account.get("tokenProgramIndex") is not None:
-                        mint = account.get("account", "")
+                for transfer in token_transfers:
+                    mint_addr = transfer.get("mint", "")
+                    if mint_addr and not mint_addr.startswith("So1111111"):
+                        mint = mint_addr
                         break
 
-            if mint:
-                # Récupérer les metadata du token
-                meta = await self._fetch_token_metadata(mint)
+                if not mint:
+                    # Chercher dans les comptes créés
+                    for account in account_data:
+                        if account.get("tokenProgramIndex") is not None:
+                            mint = account.get("account", "")
+                            break
 
-                return NewToken(
-                    mint=mint,
-                    name=meta.get("name", "Unknown"),
-                    symbol=meta.get("symbol", "???"),
-                    uri=meta.get("uri", ""),
-                    creator=creator,
-                    bonding_curve="",  # TODO: calculer la PDA
-                    timestamp=datetime.now(),
-                    signature=signature
-                )
+                if mint:
+                    # Récupérer les metadata du token
+                    meta = await self._fetch_token_metadata(mint)
+
+                    return NewToken(
+                        mint=mint,
+                        name=meta.get("name", "Unknown"),
+                        symbol=meta.get("symbol", "???"),
+                        uri=meta.get("uri", ""),
+                        creator=creator,
+                        bonding_curve="",  # TODO: calculer la PDA
+                        timestamp=datetime.now(),
+                        signature=signature
+                    )
 
         except Exception as e:
             print(f"[{self._now()}] Error fetching token details: {e}")
@@ -266,29 +277,28 @@ class PumpFunListener:
         return None
 
     async def _fetch_token_metadata(self, mint: str) -> dict:
-        """Récupère les metadata d'un token."""
-        if not self.helius_api_key:
+        """Récupère les metadata d'un token (async)."""
+        if not self.helius_api_key or not self.http_session:
             return {}
 
         try:
             url = f"https://api.helius.xyz/v0/token-metadata?api-key={self.helius_api_key}"
-            response = requests.post(url, json={
+            async with self.http_session.post(url, json={
                 "mintAccounts": [mint]
-            }, timeout=10)
+            }) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    if data and len(data) > 0:
+                        meta = data[0]
+                        onchain = meta.get("onChainMetadata", {})
+                        onchain_data = onchain.get("metadata", {}).get("data", {}) if onchain else {}
+                        offchain = meta.get("offChainMetadata", {}).get("metadata", {}) or {}
 
-            if response.status_code == 200:
-                data = response.json()
-                if data and len(data) > 0:
-                    meta = data[0]
-                    onchain = meta.get("onChainMetadata", {})
-                    onchain_data = onchain.get("metadata", {}).get("data", {}) if onchain else {}
-                    offchain = meta.get("offChainMetadata", {}).get("metadata", {}) or {}
-
-                    return {
-                        "name": onchain_data.get("name") or offchain.get("name", "Unknown"),
-                        "symbol": onchain_data.get("symbol") or offchain.get("symbol", "???"),
-                        "uri": onchain_data.get("uri", "")
-                    }
+                        return {
+                            "name": onchain_data.get("name") or offchain.get("name", "Unknown"),
+                            "symbol": onchain_data.get("symbol") or offchain.get("symbol", "???"),
+                            "uri": onchain_data.get("uri", "")
+                        }
         except Exception as e:
             print(f"[{self._now()}] Error fetching metadata: {e}")
 
