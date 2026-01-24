@@ -93,6 +93,23 @@ class HeliusAPI:
         return None
 
     @retry_with_backoff(max_retries=3, base_delay=1.0)
+    def get_asset(self, token_address: str) -> Optional[dict]:
+        """Récupère les métadonnées via DAS API getAsset (meilleur pour pump.fun)."""
+        self._rate_limit()
+        url = self.base_url
+        response = self.session.post(url, json={
+            "jsonrpc": "2.0",
+            "id": "helius-das",
+            "method": "getAsset",
+            "params": {
+                "id": token_address
+            }
+        }, timeout=30)
+        response.raise_for_status()
+        data = response.json()
+        return data.get("result")
+
+    @retry_with_backoff(max_retries=3, base_delay=1.0)
     def get_token_price(self, token_address: str) -> Optional[dict]:
         """Récupère le prix actuel d'un token via Jupiter Price API."""
         self._rate_limit()
@@ -269,7 +286,7 @@ class HeliusAPI:
             "holders": 0,
         }
 
-        # Metadata
+        # Méthode 1: Essayer le token-metadata standard
         try:
             meta = self.get_token_metadata(token_address)
             if meta:
@@ -279,17 +296,41 @@ class HeliusAPI:
                 info["name"] = onchain_data.get("name") or offchain.get("name") or ""
                 info["symbol"] = onchain_data.get("symbol") or offchain.get("symbol") or ""
         except Exception as e:
-            print(f"   ⚠️  Erreur metadata: {e}")
+            print(f"   ⚠️  Erreur metadata standard: {e}")
+
+        # Méthode 2: Si pas de metadata, essayer DAS API (meilleur pour pump.fun)
+        if not info["name"] and not info["symbol"]:
+            try:
+                asset = self.get_asset(token_address)
+                if asset:
+                    content = asset.get("content") or {}
+                    metadata = content.get("metadata") or {}
+                    info["name"] = metadata.get("name") or asset.get("name") or ""
+                    info["symbol"] = metadata.get("symbol") or asset.get("symbol") or ""
+
+                    # Fallback sur les champs de premier niveau
+                    if not info["name"]:
+                        info["name"] = asset.get("name", "")
+                    if not info["symbol"]:
+                        info["symbol"] = asset.get("symbol", "")
+            except Exception as e:
+                print(f"   ⚠️  Erreur DAS API: {e}")
 
         # Prix
-        price = self.get_token_price(token_address)
-        if price:
-            info["price_usd"] = price.get("price_usd", 0)
-            info["price_sol"] = price.get("price_sol", 0)
+        try:
+            price = self.get_token_price(token_address)
+            if price:
+                info["price_usd"] = price.get("price_usd", 0)
+                info["price_sol"] = price.get("price_sol", 0)
+        except Exception as e:
+            print(f"   ⚠️  Erreur prix: {e}")
 
         # Holders
-        holders = self.get_token_holders(token_address, limit=1)
-        info["holders"] = len(holders)
+        try:
+            holders = self.get_token_holders(token_address, limit=1)
+            info["holders"] = len(holders)
+        except:
+            pass
 
         return info
 
